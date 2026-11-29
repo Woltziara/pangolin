@@ -55,6 +55,7 @@ export function parseNodeCatalog(raw: string): NodeRecord[] {
 
 export const REGION_HK: string = '中国香港';
 export const REGION_US: string = '美国';
+export const US_AUTO_CANDIDATE_LIMIT: number = 6;
 
 export function nodeUsableForSplit(node: NodeRecord): boolean {
   if (node.outboundJson.length < 20) {
@@ -142,6 +143,7 @@ export function nodeMetaJson(node: NodeRecord): string {
   record['server'] = node.server;
   record['port'] = node.port;
   record['protocol'] = node.protocol;
+  record['nodeId'] = node.id;
   return JSON.stringify(record);
 }
 
@@ -156,6 +158,8 @@ export function splitMetaJson(yt: NodeRecord, us: NodeRecord, yt2: NodeRecord, u
   record['ytName'] = yt.name;
   record['hkName'] = yt.name;
   record['usName'] = us.name;
+  record['generalNodeId'] = yt.id;
+  record['usNodeId'] = us.id;
   record['ytMs'] = yt.latencyMs;
   record['usMs'] = us.latencyMs;
   record['yt2Name'] = yt2.name;
@@ -175,6 +179,7 @@ export function singleMetaJson(node: NodeRecord): string {
   record['port'] = node.port;
   record['protocol'] = node.protocol;
   record['split'] = false;
+  record['nodeId'] = node.id;
   record['ytName'] = node.name;
   record['hkName'] = node.name;
   record['usName'] = node.name;
@@ -355,6 +360,8 @@ export function failoverSplitMeta(metaRaw: string, payload: string): string {
       if (region.length > 0) {
         meta['region'] = region;
       }
+      meta['nodeId'] = asString(rec['singleNodeId'], '');
+      writeMetaEndpoint(meta, rec['single']);
       meta['ytFailedOver'] = rec['singleFailedOver'] === true;
       meta['usFailedOver'] = rec['singleFailedOver'] === true;
       return JSON.stringify(meta);
@@ -376,12 +383,23 @@ export function failoverSplitMeta(metaRaw: string, payload: string): string {
       meta['region'] = `${ytRegion}+美国`;
     }
     // Phase C：把故障切换标记透传到 meta，首页据此提示“已切换到备用节点”。
+    meta['generalNodeId'] = asString(rec['ytNodeId'] ?? rec['generalNodeId'], '');
+    meta['usNodeId'] = asString(rec['usNodeId'] ?? rec['chatgptNodeId'], '');
+    writeMetaEndpoint(meta, rec['us']);
     meta['ytFailedOver'] = rec['ytFailedOver'] === true;
     meta['usFailedOver'] = rec['usFailedOver'] === true;
     return JSON.stringify(meta);
   } catch (error) {
     return metaRaw;
   }
+}
+
+function writeMetaEndpoint(meta: Record<string, Object>, outbound: Object | undefined): void {
+  if (outbound === undefined || outbound === null) return;
+  const endpoint = endpointOfOutbound(JSON.stringify(outbound));
+  meta['server'] = endpoint.server;
+  meta['port'] = endpoint.port;
+  meta['protocol'] = endpoint.protocol;
 }
 
 export function backupOutboundJson(payload: string, swapYt: boolean, swapUs: boolean): string {

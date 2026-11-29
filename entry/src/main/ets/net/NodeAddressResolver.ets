@@ -5,17 +5,18 @@ import { connection } from '@kit.NetworkKit';
 // node transport sockets consume these OS-resolved IPv4/IPv6 mappings.
 // Xray races TCP addresses with bounded concurrency; IPv4 starts first to
 // retain the proven fast path while IPv6 remains available after 250 ms.
-export async function withSystemResolvedNodes(configJson: string): Promise<string> {
+export async function withSystemResolvedNodes(configJson: string, usProbe: boolean = false): Promise<string> {
   const config = JSON.parse(configJson) as Record<string, Object>;
   const outbounds = config['outbounds'] as Array<Record<string, Object>>;
   const dns = config['dns'] as Record<string, Object>;
   const hosts: Record<string, Object> = dns['hosts'] !== undefined ? dns['hosts'] as Record<string, Object> : {};
-  const resolved = new Map<string, string[]>();
+  const resolved = new Map<string, Promise<string[]>>();
+  const pending: Promise<void>[] = [];
   for (let i = 0; i < outbounds.length; i++) {
     const outbound = outbounds[i];
     const tag = outbound['tag'];
-    if (tag !== 'proxy' && tag !== 'proxy-yt' &&
-      !(typeof tag === 'string' && /^app-node-\d+$/.test(tag))) { continue; }
+    if (typeof tag !== 'string' || (tag !== 'proxy' && tag !== 'proxy-yt' && !/^app-node-\d+$/.test(tag) &&
+      !(usProbe && /^us-check-\d+$/.test(tag)))) { continue; }
     const settings = outbound['settings'] as Record<string, Object>;
     const endpoints = (Array.isArray(settings['servers']) ? settings['servers'] : settings['vnext']) as Array<Record<string, Object>>;
     if (!Array.isArray(endpoints) || endpoints.length === 0) { throw new Error('节点缺少连接地址。'); }
@@ -30,9 +31,16 @@ export async function withSystemResolvedNodes(configJson: string): Promise<strin
     for (let j = 0; j < names.length; j++) {
       const host = names[j];
       if (isIpv4(host) || host.indexOf(':') >= 0) { continue; }
-      let addresses = resolved.get(host);
-      if (addresses === undefined) { addresses = await resolveAddresses(host); resolved.set(host, addresses); }
-      hosts[host] = addresses;
+      let lookup = resolved.get(host);
+      if (lookup === undefined) {
+        lookup = resolveAddresses(host);
+        resolved.set(host, lookup);
+      }
+      if (usProbe) {
+        pending.push(lookup.then((addresses: string[]) => { hosts[host] = addresses; }, (_error: Error) => {}));
+      } else {
+        hosts[host] = await lookup;
+      }
     }
     const sockopt: Record<string, Object> = stream['sockopt'] !== undefined ? stream['sockopt'] as Record<string, Object> : {};
     sockopt['domainStrategy'] = 'ForceIP';
@@ -45,6 +53,7 @@ export async function withSystemResolvedNodes(configJson: string): Promise<strin
     stream['sockopt'] = sockopt;
     outbound['streamSettings'] = stream;
   }
+  if (usProbe) await Promise.all(pending);
   // Xray's global queryStrategy filters even static hosts before lookup.
   // Permit both families for OS-resolved node hosts, while keeping ordinary
   // upstream website resolution IPv4-only as in the existing runtime policy.

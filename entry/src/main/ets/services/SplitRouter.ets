@@ -5,6 +5,7 @@ import { tcpConnectCanary } from '../net/DataplaneCanary';
 import {
   NodeRecord,
   REGION_US,
+  US_AUTO_CANDIDATE_LIMIT,
   buildSingleOutboundPayload,
   buildSplitOutboundPayload,
   nodeUsableForSplit,
@@ -18,7 +19,7 @@ import {
 import { NodeStore, StoredNode } from './NodeStore';
 import { SettingsStore } from './SettingsStore';
 import { OUTBOUND_FILE, StatusStore } from './StatusStore';
-import { UserRuleRoute } from '../core/UserRuleMap';
+import { unmappedGroupRuleError, UserRuleRoute } from '../core/UserRuleMap';
 import { UserRuleStore } from './UserRuleStore';
 import { CONNECTION_POLICY } from './ConnectionPolicy';
 import { routesForChannel } from '../core/ChannelPolicy';
@@ -95,6 +96,10 @@ export async function prepareYtUsPlanLight(context: common.Context): Promise<str
  * 导致 id 变化）时返回 ''，由调用方回退自动路径并提示用户。
  */
 export function prepareManualPlan(context: common.Context, nodeId: string): string {
+  return writeSinglePlan(context, nodeId, []);
+}
+
+function writeSinglePlan(context: common.Context, nodeId: string, usCandidates: string[]): string {
   if (nodeId.length === 0) {
     return '';
   }
@@ -119,13 +124,12 @@ export function prepareManualPlan(context: common.Context, nodeId: string): stri
     rec.id = node.id;
     rec.group = node.group;
     const nodeGroup = node.group;
-    const backup = CONNECTION_POLICY.autoFailoverEnabled(context) ?
+    const backup = usCandidates.length === 0 && CONNECTION_POLICY.autoFailoverEnabled(context) ?
       pickManualBackup(context, rec, settings.failoverGroup) : new NodeRecord();
-    StatusStore.writeText(context, OUTBOUND_FILE,
-      annotateRolePolicy(buildSingleOutboundPayload(rec, settings.routeMode, userRules, nodeGroup, backup), context));
+    const payload = buildSingleOutboundPayload(rec, settings.routeMode, userRules, nodeGroup, backup);
+    StatusStore.writeText(context, OUTBOUND_FILE, withUsCandidates(annotateRolePolicy(payload, context), usCandidates));
     StatusStore.writeNodeMetaStaging(context, singleMetaJson(rec));
-    hilog.info(LOG_DOMAIN, LOG_TAG, 'manual pin %{public}s', shortNodeName(node.name));
-    return NodeStore.displayName(node);
+    return usCandidates.length > 0 ? '正在验证美国节点的代理连接' : NodeStore.displayName(node);
   }
   return '';
 }
@@ -140,7 +144,7 @@ export function writePrepareHint(context: common.Context, text: string): void {
 
 export async function prepareYtUsPlan(context: common.Context, light: boolean): Promise<string> {
   if (CONNECTION_POLICY.mode(context) === 'single') { return prepareFreeSingle(context); }
-  const nodes = StatusStore.readNodes(context);
+  const nodes = NodeStore.loadNodes(context).map((node: StoredNode) => storedToRecord(node));
   if (nodes.length === 0) {
     return '';
   }
@@ -167,29 +171,40 @@ export async function prepareYtUsPlan(context: common.Context, light: boolean): 
   const roleSettings = SettingsStore.load(context);
   const previous = StatusStore.readNodeMeta(context);
   let yt = pinnedRoleNode(context, roleSettings.generalNodeId, '通用线路') ??
-    reusableNode(ytPool, previous.ytName);
-  let us = pinnedRoleNode(context, roleSettings.chatgptNodeId, 'ChatGPT 线路') ??
-    reusableNode(usList, previous.usName.length > 0 ? previous.usName : previous.name);
-  // Selection is reusable; reachability is checked by the running VPN. Only
-  // first selection / a missing catalog entry needs foreground ranking.
+    reusableNode(ytPool, previous.generalNodeId);
+  let us = pinnedRoleNode(context, roleSettings.chatgptNodeId, '美国线路');
+  const verifyUs = us === null && roleSettings.routeMode !== 'direct' && usList.some((node: NodeRecord) => node.region === REGION_US);
+  if (us === null && !verifyUs) us = reusableNode(usList, previous.usNodeId);
   if (yt === null || us === null) {
-    await pingAll(probe);
-    persistPingResults(context, NodeStore.loadNodes(context), probe);
+    const toProbe = yt === null ? probe : usList;
+    await pingAll(toProbe);
+    persistPingResults(context, NodeStore.loadNodes(context), toProbe);
     yt = yt ?? pickFastestNode(ytPool, US_FALLBACK);
+  }
+  const userRules = UserRuleStore.enabledRoutes(context);
+  let usCandidates: string[] = [];
+  if (verifyUs) {
+    const generalGroup = yt.group;
+    const eligible = usList.filter((node: NodeRecord) => node.region === REGION_US &&
+      unmappedGroupRuleError(userRules, generalGroup, node.group).length === 0);
+    if (eligible.length === 0) throw new Error('美国节点没有匹配当前分组规则的线路');
+    const shortlist = selectUsCandidates(eligible);
+    us = shortlist[0];
+    usCandidates = shortlist.map((node: NodeRecord) => node.id);
+  } else {
     us = us ?? pickFastestNode(usList, US_FALLBACK);
   }
   if (yt.name.length === 0 || us.name.length === 0) {
     throw new Error('无法选出可用节点');
   }
-  // Phase C：主选不变（保持既有行为）；备用候选按 failoverGroup 限定分组，
-  // 组内没有备用时 yt2/us2 为空，payload 不含第二节点，故障切换自然不发生。
+  // 自动美国线路的备用需通过与主线路相同的代理检查，由 VPN 进程填入。
   const settings = SettingsStore.load(context);
   let ytBackupPool = ytPool;
   let usBackupPool = usList;
   if (settings.failoverGroup.length > 0) {
     ytBackupPool = filterByGroup(ytPool, settings.failoverGroup);
     usBackupPool = filterByGroup(usList, settings.failoverGroup);
-    if (pickSecondBest(ytBackupPool, yt.name, US_FALLBACK, yt.id).name.length === 0 &&
+    if (!verifyUs && pickSecondBest(ytBackupPool, yt.name, US_FALLBACK, yt.id).name.length === 0 &&
       pickSecondBest(usBackupPool, us.name, US_FALLBACK, us.id).name.length === 0) {
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'failover group %{public}s has no backup', settings.failoverGroup);
       writePrepareHint(context, `分组「${settings.failoverGroup}」内无备用节点`);
@@ -197,23 +212,23 @@ export async function prepareYtUsPlan(context: common.Context, light: boolean): 
   }
   let yt2 = CONNECTION_POLICY.autoFailoverEnabled(context) ?
     pickSecondBest(ytBackupPool, yt.name, US_FALLBACK, yt.id) : new NodeRecord();
-  let us2 = CONNECTION_POLICY.autoFailoverEnabled(context) ?
+  let us2 = !verifyUs && CONNECTION_POLICY.autoFailoverEnabled(context) ?
     pickSecondBest(usBackupPool, us.name, US_FALLBACK, us.id) : new NodeRecord();
-  if (CONNECTION_POLICY.autoFailoverEnabled(context) && (yt2.name.length === 0 || us2.name.length === 0)) {
-    await pingBackupCandidates(context, ytBackupPool, yt);
-    await pingBackupCandidates(context, usBackupPool, us);
-    yt2 = pickSecondBest(ytBackupPool, yt.name, US_FALLBACK, yt.id);
-    us2 = pickSecondBest(usBackupPool, us.name, US_FALLBACK, us.id);
+  if (CONNECTION_POLICY.autoFailoverEnabled(context)) {
+    if (yt2.name.length === 0) {
+      await pingBackupCandidates(context, ytBackupPool, yt);
+      yt2 = pickSecondBest(ytBackupPool, yt.name, US_FALLBACK, yt.id);
+    }
+    if (!verifyUs && us2.name.length === 0) {
+      await pingBackupCandidates(context, usBackupPool, us);
+      us2 = pickSecondBest(usBackupPool, us.name, US_FALLBACK, us.id);
+    }
   }
-  // Phase C2：用户分流规则随 payload 下发（XrayRuntime 注入规则链）。
-  const userRules = UserRuleStore.enabledRoutes(context);
-  const ytGroup = yt.group;
-  const usGroup = us.group;
-  StatusStore.writeText(context, OUTBOUND_FILE,
-    annotateRolePolicy(buildSplitOutboundPayload(yt, us, yt2, us2, settings.routeMode, userRules, ytGroup, usGroup), context));
+  const payload = buildSplitOutboundPayload(yt, us, yt2, us2, settings.routeMode, userRules, yt.group, us.group);
+  StatusStore.writeText(context, OUTBOUND_FILE, withUsCandidates(annotateRolePolicy(payload, context), usCandidates));
   StatusStore.writeNodeMetaStaging(context, splitMetaJson(yt, us, yt2, us2));
-  const summary =
-    `通用 ${shortNodeName(yt.name)}${msSuffix(yt)} · ChatGPT ${shortNodeName(us.name)}${msSuffix(us)}`;
+  const usStatus = verifyUs ? '正在验证美国节点' : `ChatGPT ${shortNodeName(us.name)}${msSuffix(us)}`;
+  const summary = `通用 ${shortNodeName(yt.name)}${msSuffix(yt)} · ${usStatus}`;
   hilog.info(LOG_DOMAIN, LOG_TAG, 'yt/us %{public}s yt2=%{public}s us2=%{public}s',
     summary, shortNodeName(yt2.name), shortNodeName(us2.name));
   return summary;
@@ -230,13 +245,24 @@ async function prepareFreeSingle(context: common.Context): Promise<string> {
   const nodes = NodeStore.loadNodes(context).filter((node: StoredNode) => nodeUsableForSplit(storedToRecord(node)));
   if (nodes.length === 0) { throw new Error('请先导入可连接的节点'); }
   const previous = StatusStore.readNodeMeta(context);
-  let selected = nodes.find((node: StoredNode) => node.name === (previous.ytName || previous.name));
+  if (settings.singleAutoUs) {
+    const pool = nodes.filter((node: StoredNode) => node.region === REGION_US).map((node: StoredNode) => storedToRecord(node));
+    if (pool.length === 0) throw new Error('请先添加可连接的美国节点');
+    if (settings.routeMode === 'direct') {
+      return writeSinglePlan(context, (reusableNode(pool, previous.nodeId) ?? pool[0]).id, []);
+    }
+    await pingAll(pool);
+    persistPingResults(context, nodes, pool);
+    const shortlist = selectUsCandidates(pool);
+    return writeSinglePlan(context, shortlist[0].id, shortlist.map((node: NodeRecord) => node.id));
+  }
+  let selected = nodes.find((node: StoredNode) => node.id === previous.nodeId);
   if (selected === undefined) {
     const pool = nodes.map((node: StoredNode) => storedToRecord(node));
     await pingAll(pool);
     persistPingResults(context, nodes, pool);
     const fastest = pickFastestNode(pool, []);
-    selected = nodes.find((node: StoredNode) => node.name === fastest.name) ?? nodes[0];
+    selected = nodes.find((node: StoredNode) => node.id === fastest.id) ?? nodes[0];
   }
   await discoverBackupsForId(context, selected.id);
   return prepareManualPlan(context, selected.id);
@@ -277,7 +303,7 @@ function persistPingResults(context: common.Context, stored: StoredNode[], probe
   for (let i = 0; i < probed.length; i++) {
     const rec = probed[i];
     for (let j = 0; j < stored.length; j++) {
-      if ((rec.id.length > 0 && stored[j].id === rec.id) || (rec.id.length === 0 && stored[j].name === rec.name)) {
+      if (rec.id.length > 0 && stored[j].id === rec.id) {
         NodeStore.updateLatency(context, stored[j].id, rec.latencyMs, rec.latencyText);
         stored[j].latencyMs = rec.latencyMs;
         stored[j].latencyText = rec.latencyText;
@@ -369,6 +395,21 @@ function msSuffix(node: NodeRecord): string {
   return '';
 }
 
+function withUsCandidates(payload: string, ids: string[]): string {
+  if (ids.length === 0) return payload;
+  const plan = JSON.parse(payload) as Record<string, Object>;
+  plan['usCandidates'] = ids;
+  return JSON.stringify(plan);
+}
+
+function selectUsCandidates(nodes: NodeRecord[]): NodeRecord[] {
+  const ranked = nodes.filter((node: NodeRecord) => node.id.length > 0 && node.latencyMs >= 0)
+    .sort((left: NodeRecord, right: NodeRecord) => left.latencyMs - right.latencyMs)
+    .slice(0, US_AUTO_CANDIDATE_LIMIT);
+  if (ranked.length === 0) throw new Error('美国节点 TCP 测速全部失败，请检查订阅或当前网络');
+  return ranked;
+}
+
 async function pingAll(nodes: NodeRecord[]): Promise<void> {
   for (let start = 0; start < nodes.length; start += PING_BATCH) {
     const jobs: Array<Promise<void>> = [];
@@ -380,10 +421,10 @@ async function pingAll(nodes: NodeRecord[]): Promise<void> {
   }
 }
 
-function reusableNode(nodes: NodeRecord[], name: string): NodeRecord | null {
-  if (name.length === 0) { return null; }
+function reusableNode(nodes: NodeRecord[], id: string): NodeRecord | null {
+  if (!id) { return null; }
   for (let i = 0; i < nodes.length; i++) {
-    if (nodes[i].name === name && nodeUsableForSplit(nodes[i])) { return nodes[i]; }
+    if (nodes[i].id === id && nodeUsableForSplit(nodes[i])) { return nodes[i]; }
   }
   return null;
 }

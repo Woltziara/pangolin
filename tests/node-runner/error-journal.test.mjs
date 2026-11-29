@@ -22,6 +22,8 @@ files['/sandbox/error-journal.1.jsonl']=JSON.stringify({schema:1,at:1,message:'o
 files['/sandbox/error-journal.jsonl']=Array.from({length:501},(_,i)=>JSON.stringify({schema:1,at:i+2,message:'new'})).join('\n');
 const report=E.read({filesDir:'/sandbox'});
 assert.equal(report.count,500);assert.equal(report.totalRecords,502);assert.equal(report.omittedFromReport,2);assert.equal(report.corruptLines,1);assert.equal(report.records[0].at,3);
+const frozen=E.read({filesDir:'/sandbox'},true);
+assert.equal(frozen.count,502);assert.equal(frozen.omittedFromReport,0);assert.equal(frozen.records[0].at,1);
 const failing=makeLoader({'@kit.CoreFileKit':{fileIo:{}},'@kit.AbilityKit':{errorManager:{on(){throw Error('no observer');}}},'native/TunnelNative.ets':{configureErrorLog(){},recordErrorLog(){throw Error('disk full');}}},{},{realLogging:true})('services/ErrorJournal.ets').ErrorJournal;
 assert.doesNotThrow(()=>failing.start({filesDir:'/sandbox'},'ui'));assert.doesNotThrow(()=>failing.error('ui',new Error('original')));
 console.log('PASS actual error journal: exceptions, promise rejection, private placeholders, report limits, and storage failure isolation');

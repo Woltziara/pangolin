@@ -15,7 +15,7 @@ import { NodeStore, StoredNode } from './NodeStore';
 import { OUTBOUND_FILE, StatusStore } from './StatusStore';
 import { SubscriptionStore } from './SubscriptionStore';
 import { USER_RULES_FILE } from './UserRuleStore';
-import { JOURNAL_FILES } from './RuntimeJournal';
+import { JOURNAL_FILES, LIFECYCLE_FILES } from './RuntimeJournal';
 import { ERROR_JOURNAL_FILES } from './ErrorJournal';
 
 // 清理日志覆盖的 filesDir 文件名：事件账本 + 内核访问日志 + 自证探测记录。
@@ -117,7 +117,7 @@ export class DataManagement {
     const result = new ClearLogsResult();
     const reportFiles = StatusStore.listNamesStrict(context).filter((name: string) =>
       /^(diagnostic-report-|incident-report-)\d+\.json$/.test(name));
-    const targets = LOG_FILES.concat(JOURNAL_FILES, ERROR_JOURNAL_FILES, ['native-stats.json'], reportFiles);
+    const targets = LOG_FILES.concat(JOURNAL_FILES, LIFECYCLE_FILES, ERROR_JOURNAL_FILES, ['native-stats.json'], reportFiles);
     for (let i = 0; i < targets.length; i++) {
       const name = targets[i];
       assertSafeName(name);

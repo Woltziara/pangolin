@@ -574,7 +574,7 @@ export struct Settings {
         Divider()
         this.PrivacyRow('清空全部数据', '删除本机节点、订阅、规则和设置', true, () => { this.confirmWipeAll(); })
       }.width('100%').backgroundColor($r('sys.color.comp_background_primary')).borderRadius(20).clip(true)
-      this.Explain('跨会话运行日志另按最多 48 小时 / 4 MiB 滚动保存，满后提前淘汰；故障现场保留最近 5 份。清理日志会一并删除本机副本，不删除你已另存的文件。')
+      this.Explain('跨会话运行日志按 7 天 / 128 MiB 上限滚动保存，容量满可能提前淘汰；手动保存的故障现场独立保留。清理日志会一并删除本机副本，不删除你已另存的文件。')
       if (this.exportPath.length > 0) { this.Explain(this.exportPath) }
     }.width('100%').alignItems(HorizontalAlign.Start)
 

@@ -86,7 +86,7 @@ export class ConnectionController {
   // start. The owner also checks persisted intent before accepting late Wants.
   async stop(context: common.UIAbilityContext, cancelIntent: boolean = true): Promise<DataplaneStatus> {
     if (cancelIntent) this.requestCancel();
-    BACKGROUND_PROBE_HOST.stop(context, 'Controller.stop');
+    BACKGROUND_PROBE_HOST.stop(context, cancelIntent ? 'Controller.stop' : 'Controller.rebuild');
     if (this.stopFlight !== null) return this.stopFlight;
     const run = this.stopLocked(context);
     this.stopFlight = run;
@@ -270,27 +270,31 @@ export class ConnectionController {
     return StatusStore.readStatus(context);
   }
 
-  async rebuild(context: common.UIAbilityContext): Promise<DataplaneStatus> {
+  async rebuild(context: common.UIAbilityContext, allowed: () => boolean = (): boolean => true,
+    allowSystemDestroyed: boolean = false): Promise<DataplaneStatus> {
+    if (!allowed()) return StatusStore.readStatus(context);
     const epoch = this.beginStartIntent();
     return this.enqueueStatus(async (): Promise<DataplaneStatus> => {
       const release = LIFECYCLE_GATE.beginPreparation();
       try {
       const live = StatusStore.readOwnerStatus(context);
-      if (live.generation.length === 0 || !live.desiredRunning) throw new Error('没有当前运行线路，请使用连接。');
+      if (live.generation.length === 0 || (!live.desiredRunning &&
+        !(allowSystemDestroyed && live.endReason === 'system-destroyed'))) throw new Error('没有当前运行线路，请使用连接。');
       const snapshot = await deadline(RunningSnapshot.read(context), 10000, '运行快照核验超时，原连接不变');
       if (snapshot.generation !== live.generation || snapshot.payloadDigest !== live.payloadDigest ||
         snapshot.revision !== live.sessionRevision) throw new Error('快照不属于当前运行线路，未重建 VPN。');
-      if (!this.isStartIntentLive(epoch)) return StatusStore.readStatus(context);
+      if (!allowed() || !this.isStartIntentLive(epoch)) return StatusStore.readStatus(context);
       const latest = StatusStore.readOwnerStatus(context);
-      if (latest.generation !== live.generation || latest.sessionRevision !== live.sessionRevision || !latest.desiredRunning) {
+      if (latest.generation !== live.generation || latest.sessionRevision !== live.sessionRevision ||
+        (!latest.desiredRunning && !(allowSystemDestroyed && latest.endReason === 'system-destroyed'))) {
         throw new Error('故障现场已变化，未重建 VPN。');
       }
       const stopped = await this.stop(context, false);
-      if (!this.isStartIntentLive(epoch) || stopped.phase !== PHASE_STOPPED) return stopped;
+      if (!allowed() || !this.isStartIntentLive(epoch) || stopped.phase !== PHASE_STOPPED) return stopped;
       // Re-read the same encrypted snapshot. No call to prepareCore/SplitRouter,
       // current settings or any automatic candidate selection occurs here.
       const checked = await deadline(RunningSnapshot.read(context, snapshot.id), 10000, '原快照重新核验超时');
-      if (!this.isStartIntentLive(epoch)) return StatusStore.readStatus(context);
+      if (!allowed() || !this.isStartIntentLive(epoch)) return StatusStore.readStatus(context);
       return await this.dispatchStart(context, MODE_FULL, epoch, checked.id);
       } finally { release(); }
     });
@@ -313,15 +317,23 @@ export class ConnectionController {
   }
 
   /** Resume the exact committed session after the previous VPN process vanished. */
-  async resumeAfterOwnerExit(context: common.UIAbilityContext, knownEmptyPid: number = -1): Promise<DataplaneStatus> {
+  async resumeAfterOwnerExit(context: common.UIAbilityContext, knownEmptyPid: number = -1,
+    allowed: () => boolean = (): boolean => true, allowSystemDestroyed: boolean = false): Promise<DataplaneStatus> {
+    if (!allowed()) return StatusStore.readStatus(context);
     const live = StatusStore.readOwnerStatus(context);
-    if (live.generation.length === 0 || !live.desiredRunning) throw new Error('没有待恢复的运行线路');
+    if (live.generation.length === 0 || (!live.desiredRunning &&
+      !(allowSystemDestroyed && live.endReason === 'system-destroyed'))) throw new Error('没有待恢复的运行线路');
     const snapshot = await deadline(RunningSnapshot.read(context), 10000, '原线路快照核验超时');
     if (snapshot.generation !== live.generation || snapshot.revision !== live.sessionRevision ||
       snapshot.payloadDigest !== live.payloadDigest) throw new Error('原线路快照与旧连接不一致，未更换节点');
-    const stopped = await this.recoverStoppedOwner(context, knownEmptyPid);
+    if (!allowed()) return StatusStore.readStatus(context);
+    const recovery = this.recoverStoppedOwner(context, knownEmptyPid);
+    const recoveryEpoch = this.startEpoch;
+    const stopped = await recovery;
+    if (!allowed() || this.startEpoch !== recoveryEpoch) return StatusStore.readStatus(context);
     if (stopped.phase !== PHASE_STOPPED) return stopped;
     const checked = await deadline(RunningSnapshot.read(context, snapshot.id), 10000, '原线路快照重新核验超时');
+    if (!allowed() || this.startEpoch !== recoveryEpoch) return StatusStore.readStatus(context);
     if (checked.generation !== live.generation || checked.revision !== live.sessionRevision ||
       checked.payloadDigest !== live.payloadDigest) throw new Error('原线路快照已变化，未更换节点');
     const epoch = this.beginStartIntent();
@@ -333,7 +345,9 @@ export class ConnectionController {
   }
 
   /** The OS VPN may be gone while its original extension process still lives. */
-  async resumeWithAbsentBearer(context: common.UIAbilityContext): Promise<DataplaneStatus> {
+  async resumeWithAbsentBearer(context: common.UIAbilityContext,
+    allowed: () => boolean = (): boolean => true, allowSystemDestroyed: boolean = false): Promise<DataplaneStatus> {
+    if (!allowed()) return StatusStore.readStatus(context);
     if (await this.boundedVpnBearerState(800) !== 'absent') {
       throw new Error('系统 VPN 状态已变化，请重新检查');
     }
@@ -351,7 +365,8 @@ export class ConnectionController {
       if (vpnPid > 0) throw new Error('检测到多个 VPN 后台进程，已保留现场');
       vpnPid = row.pid;
     }
-    if (vpnPid < 0) return this.resumeAfterOwnerExit(context);
+    if (!allowed()) return StatusStore.readStatus(context);
+    if (vpnPid < 0) return this.resumeAfterOwnerExit(context, -1, allowed, allowSystemDestroyed);
     const before = StatusStore.readStrictText(context, CONTROL_FILE);
     const ownerRaw = StatusStore.readStrictText(context, 'dataplane-status.json');
     const owner = StatusStore.readOwnerStatus(context);
@@ -377,9 +392,10 @@ export class ConnectionController {
       row.processName === `${BUNDLE_NAME}:vpn` && row.bundleNames.indexOf(BUNDLE_NAME) >= 0)) {
       throw new Error('VPN 后台进程已变化，请重新检查');
     }
-    if (ack['empty'] === true) return this.resumeAfterOwnerExit(context, vpnPid);
+    if (!allowed()) return StatusStore.readStatus(context);
+    if (ack['empty'] === true) return this.resumeAfterOwnerExit(context, vpnPid, allowed, allowSystemDestroyed);
     if (ack['empty'] === false && ack['generation'] === owner.generation &&
-      ack['ownerInstance'] === owner.ownerInstance) return this.rebuild(context);
+      ack['ownerInstance'] === owner.ownerInstance) return this.rebuild(context, allowed, allowSystemDestroyed);
     throw new Error('VPN 后台与旧连接不属于同一进程，已保留现场');
   }
 
@@ -611,19 +627,9 @@ export class ConnectionController {
   private rememberLastGood(context: common.UIAbilityContext): void {
     try {
       const meta = StatusStore.readNodeMeta(context);
-      const used = meta.usName.length > 0 ? meta.usName : meta.name;
-      if (used.length === 0) {
-        return;
-      }
-      const nodes = NodeStore.loadNodes(context);
-      for (let i = 0; i < nodes.length; i++) {
-        if (nodes[i].name === used) {
-          SettingsStore.update(context, (settings) => {
-            settings.lastGoodNodeId = nodes[i].id;
-          });
-          return;
-        }
-      }
+      const usedId = meta.split ? meta.usNodeId : meta.nodeId;
+      if (!usedId || !NodeStore.loadNodes(context).some((node) => node.id === usedId)) return;
+      SettingsStore.update(context, (settings) => { settings.lastGoodNodeId = usedId; });
     } catch (error) {
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'rememberLastGood %{public}s', this.errorMessage(error));
     }

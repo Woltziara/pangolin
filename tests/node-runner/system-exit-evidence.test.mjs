@@ -4,6 +4,7 @@ import {makeLoader} from './helpers/ets-loader.mjs';
 const files=new Map(); let watcher, removed, writes=0, denied=false;
 const ctx={filesDir:'/fixture'};
 const load=makeLoader({
+  '@kit.CoreFileKit':{fileIo:{readTextSync(){return 'Fault thread info:\n#00 pc 00000000000520b0 /system/lib64/libace_napi.z.so(secret-not-exported)(f5fb56cc0b164f0c295c0cdc08ba3ee0)\npassword=credential-sentinel\nx0:00112233\n';}}},
   '@kit.AbilityKit':{},
   '@kit.PerformanceAnalysisKit':{hilog:{info(){},warn(){}},hiAppEvent:{domain:{OS:'OS'},
     event:{APP_CRASH:'APP_CRASH',APP_FREEZE:'APP_FREEZE',APP_KILLED:'APP_KILLED'},
@@ -26,6 +27,10 @@ let rows=E.read(ctx); assert.equal(rows.length,1); assert.equal(rows[0].time,pas
 assert(rows[0].receivedAt>past); assert.equal(rows[0].pid,49493);
 assert.deepEqual(Array.from(rows[0].logFiles),['APP_CRASH_1700000000000_49493.log']);
 assert.equal(rows[0].generation,undefined,'historical exit must not acquire current session identity');
+assert.equal(rows[0].stackCapture,'captured');
+assert.equal(rows[0].nativeFrames[1],'#00 pc 00000000000520b0 libace_napi.z.so (f5fb56cc0b164f0c295c0cdc08ba3ee0)');
+assert(!JSON.stringify(rows).includes('secret-not-exported'));
+assert(!JSON.stringify(rows).includes('x0:'));
 assert(!files.get(F).includes('credential-sentinel'));assert(!files.get(F).includes('private request body'));
 const before=writes; emit('APP_CRASH',{time:past,pid:49493,process_name:'com.oscarwoltz.tongdao:vpn',reason:'SIGSEGV'});
 assert.equal(writes,before,'redelivery does not duplicate an exit');

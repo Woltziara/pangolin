@@ -90,4 +90,20 @@ function allow(f){f.files.set('connection-layers.json',JSON.stringify({generatio
  await assert.rejects(f.controller.resumeWithAbsentBearer({}),/身份未确认/);
  assert.deepEqual(calls,['rebuild','owner-exit:11','owner-exit:-1']);count++;
 }
-console.log(`PASS ${count} production controller/owner scenarios: OS-only false-stop, real proof, hung API deadline, stale proof, business isolation, snapshot preflight, pinned rebuild, owner-exit resume, cancellation, late Want fence`);
+// A stop arriving while disappearance proof/snapshot work is pending must
+// never be overwritten by the recovery's later beginStartIntent().
+{
+ const f=fixture(),gate=deferred();f.snapshotRead=()=>({id:'old-1',generation:'old',revision:1,payloadDigest:'abc12345'});
+ f.controller.recoverStoppedOwner=async()=>{f.controller.requestCancel();await gate.promise;f.proveStopped();return f.owner();};
+ const work=f.controller.resumeAfterOwnerExit({});await flush();f.controller.requestCancel();gate.resolve();await work;
+ assert(!f.events.some(e=>e.start));count++;
+}
+{
+ const f=fixture();f.setOwner({desiredRunning:false,endReason:'system-destroyed'});
+ f.snapshotRead=()=>({id:'old-1',generation:'old',revision:1,payloadDigest:'abc12345'});
+ f.controller.recoverStoppedOwner=async()=>{f.proveStopped();return f.owner();};f.startAction=async want=>f.connectedStart(want);
+ await assert.rejects(f.controller.resumeAfterOwnerExit({}),/没有待恢复/);
+ const result=await f.controller.resumeAfterOwnerExit({},-1,()=>true,true);
+ assert.equal(result.phase,'UNPROVEN');assert.equal(f.prepared,0);count++;
+}
+console.log(`PASS ${count} production controller/owner recovery scenarios including system destruction and cancellation during disappearance proof`);

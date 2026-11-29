@@ -9,6 +9,7 @@ import { promptAction, router } from '@kit.ArkUI';
 import { SubscriptionManager, UpdateResult } from '../services/SubscriptionManager';
 import { SubscriptionScheduler } from '../services/SubscriptionScheduler';
 import { SubscriptionRecord, SubscriptionStore } from '../services/SubscriptionStore';
+import { subscriptionDisplayNames } from '../services/NodeSourceLabels';
 import { DataManagement } from '../services/DataManagement';
 import { formatBytes, formatDate, formatRelativeTime, maskUrlMiddle } from '../services/UiFormat';
 
@@ -82,6 +83,7 @@ struct RenameDialog {
 @Component
 struct Subscriptions {
   @State subs: Array<SubscriptionRecord> = [];
+  @State sourceNames: Record<string, string> = {};
   @State updatingIds: Array<string> = [];
   @State busyAll: boolean = false;
   @State newUrl: string = '';
@@ -106,6 +108,7 @@ struct Subscriptions {
       return;
     }
     this.subs = SubscriptionStore.load(ctx);
+    this.sourceNames = subscriptionDisplayNames(this.subs);
     this.removalToResume = DataManagement.pendingSubscriptionRemoval(ctx);
   }
 
@@ -306,7 +309,7 @@ struct Subscriptions {
   SubRow(sub: SubscriptionRecord) {
     Column({ space: 8 }) {
       Row() {
-        Text(sub.name)
+        Text(this.sourceNames[sub.id] ?? sub.name)
           .fontSize(16)
           .fontColor($r('sys.color.ohos_id_color_text_primary'))
           .layoutWeight(1)

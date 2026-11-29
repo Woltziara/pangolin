@@ -1,3 +1,5 @@
+import { loadNodeSourceLabels, nodeSourceLabel } from '../services/NodeSourceLabels';
+import { DiagnosticReport } from '../services/DiagnosticReport';
 import { deadline } from '../services/AsyncDeadline';
 import { probeIdentity, probeIssue, probeHomeSummary } from '../net/ProbeResult';
 import { LAYERS_FILE, rebuildEvidence } from '../net/LayerEvidence';
@@ -72,6 +74,9 @@ const RESTORE_CHECK_FAILED: string = '连接已启动，但网络检测未通过
 @Entry
 @Component
 struct Index {
+  @State incidentName: string = '';
+  @State incidentMessage: string = '';
+  @State incidentBusy: boolean = false;
   @State activeTab: number = 0;
   @State pageRevision: number = 0;
   @State honestLabel: string = '未连接';
@@ -121,6 +126,8 @@ struct Index {
   @State foldStatus: number = 0;
   @State foldable: boolean = false;
   @State configuredNodes: StoredNode[] = [];
+  @State sourceLabels: Record<string, string> = {};
+  @State runningNodeId: string = '';
   @State configPending: boolean = false;
   @State dualChannel: boolean = false;
   @State nodeSpeedRunning: boolean = false;
@@ -147,6 +154,7 @@ struct Index {
     try { display.on('foldDisplayModeChange', this.foldChanged); display.on('foldStatusChange', this.foldPostureChanged); } catch (error) {}
     const ctx = this.context;
     if (ctx !== null) {
+      this.incidentName = DiagnosticReport.latestIncident(ctx);
       window.getLastWindow(ctx).then((win: window.Window) => { this.mainWindow = win; }).catch(() => {});
       try { this.nodes = StatusStore.readNodes(ctx); } catch (_error) { this.operationError = '节点资料无法读取；原文件保留，未创建空配置。'; }
       let meta: NodeMeta | undefined = undefined;
@@ -302,6 +310,7 @@ struct Index {
     // Selection changes remain actionable while the owner receipt is stale.
     this.settings = SettingsStore.load(ctx);
     this.configuredNodes = NodeStore.loadNodes(ctx);
+    this.sourceLabels = loadNodeSourceLabels(ctx);
     if (AppliedPolicy.matches(ctx)) { this.configPending = false; }
     else if (AppliedPolicy.savedSelectionChanged(ctx) || AppliedPolicy.current(ctx) !== null) { this.configPending = true; }
     const stale = plane.honestLabel === '状态过期，不能当成已断开';
@@ -379,6 +388,7 @@ struct Index {
     this.ytName = meta.ytName;
     this.usName = meta.usName.length > 0 ? meta.usName : meta.name;
     // Phase C：模式行常显；故障切换/固定节点回退提示来自 meta 与 prepare 提示文件。
+    this.runningNodeId = meta.nodeId;
     this.subscriptionHint = this.currentSubscriptionHint(ctx, plane);
     this.refreshNodeSpeed();
     this.refreshCount += 1;
@@ -414,7 +424,8 @@ struct Index {
     } else if (settings.routeMode === ROUTE_DIRECT) {
       mode = '全部直连';
     }
-    const selection = settings.selectionMode === SELECT_MANUAL ? '固定节点' : '自动选择';
+    const selection = this.dualChannel ? (settings.selectionMode === SELECT_MANUAL ? '固定节点' : '自动选择') :
+      settings.singleNodeId.length > 0 ? '固定节点' : this.autoRoleLabel(false);
     return `模式：${mode} · ${selection}`;
   }
 
@@ -767,10 +778,23 @@ struct Index {
     return name.replace('-PRO-', ' · ').replace(/-流量倍率:[0-9.]+$/, '');
   }
 
-  private roleOptions(): SelectOption[] {
-    const out: SelectOption[] = [{ value: '自动选择' }];
-    this.configuredNodes.forEach((node: StoredNode) => { out.push({ value: this.shortName(NodeStore.displayName(node)) }); });
+  private roleOptions(chatgpt: boolean): SelectOption[] {
+    const out: SelectOption[] = [{ value: this.autoRoleLabel(chatgpt) }];
+    this.configuredNodes.forEach((node: StoredNode) => {
+      out.push({ value: `${this.shortName(NodeStore.displayName(node))} · ${nodeSourceLabel(this.sourceLabels, node.sourceId)}` });
+    });
     return out;
+  }
+
+  private autoRoleLabel(chatgpt: boolean): string {
+    const us = this.dualChannel ? chatgpt && this.configuredNodes.some((node: StoredNode) => node.region === REGION_US) :
+      this.settings.singleAutoUs;
+    return us ? '自动选择美国节点' : '自动选择';
+  }
+
+  private sourceForNodeId(id: string): string {
+    const node = this.configuredNodes.find((item: StoredNode) => item.id === id);
+    return node === undefined ? '' : nodeSourceLabel(this.sourceLabels, node.sourceId);
   }
 
   private roleIndex(chatgpt: boolean): number {
@@ -780,9 +804,11 @@ struct Index {
 
   private roleValue(chatgpt: boolean): string {
     const id = !this.dualChannel ? this.settings.singleNodeId : chatgpt ? this.settings.chatgptNodeId : this.settings.generalNodeId;
-    if (id.length === 0) { return '自动选择'; }
+    if (id.length === 0) { return this.autoRoleLabel(chatgpt); }
     const node = this.configuredNodes.find((n: StoredNode) => n.id === id);
-    return node === undefined ? '节点已不可用' : this.shortName(NodeStore.displayName(node));
+    if (node === undefined) return '节点已不可用';
+    const name = this.shortName(NodeStore.displayName(node));
+    return this.dualChannel ? `${name} · ${nodeSourceLabel(this.sourceLabels, node.sourceId)}` : name;
   }
 
   private selectRole(chatgpt: boolean, index: number): void {
@@ -792,7 +818,7 @@ struct Index {
     const id = index > 0 ? this.configuredNodes[index - 1].id : '';
     if (id === (!this.dualChannel ? this.settings.singleNodeId : chatgpt ? this.settings.chatgptNodeId : this.settings.generalNodeId)) { return; }
     SettingsStore.update(this.context, (settings) => {
-      if (!this.dualChannel) { settings.singleNodeId = id; }
+      if (!this.dualChannel) { settings.singleNodeId = id; settings.singleAutoUs = false; }
       else {
         settings.selectionMode = 'auto'; settings.manualNodeId = '';
         if (chatgpt) { settings.chatgptNodeId = id; } else { settings.generalNodeId = id; }
@@ -996,6 +1022,10 @@ struct Index {
       }.width('100%')
       Text(this.running && !this.needsSystemAction ? this.shortName(this.selectedName || this.usName) : this.roleValue(false))
         .fontSize(17).fontWeight(FontWeight.Medium).maxLines(2).width('100%')
+      if (this.sourceForNodeId(this.running && !this.needsSystemAction ? this.runningNodeId : this.settings.singleNodeId).length > 0) {
+        Text(this.sourceForNodeId(this.running && !this.needsSystemAction ? this.runningNodeId : this.settings.singleNodeId))
+          .fontSize(12).fontColor($r('sys.color.ohos_id_color_text_secondary')).width('100%')
+      }
       Row({ space: 10 }) {
         Text(this.selectedLatency()).fontSize(13).fontColor($r('sys.color.ohos_id_color_text_secondary')).layoutWeight(1)
         Button(this.nodeSpeedRunning ? '测速中' : '测速').buttonStyle(ButtonStyleMode.TEXTUAL)
@@ -1078,7 +1108,7 @@ struct Index {
     Column({ space: 8 }) {
       Text(!this.dualChannel ? '单通道节点' : chatgpt ? 'ChatGPT' : '通用').fontSize(16).fontWeight(FontWeight.Medium)
       Row({ space: 8 }) {
-        Select(this.roleOptions()).selected(this.roleIndex(chatgpt)).value(this.roleValue(chatgpt))
+        Select(this.roleOptions(chatgpt)).selected(this.roleIndex(chatgpt)).value(this.roleValue(chatgpt))
           .layoutWeight(1).onSelect((index: number) => { this.selectRole(chatgpt, index); })
         if (!this.dualChannel) {
           Button(this.nodeSpeedRunning ? '测速中' : '测速').fontSize(14)
@@ -1153,6 +1183,41 @@ struct Index {
           }
         })
     }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
+  private async saveIncident(): Promise<void> {
+    const ctx = this.context;
+    if (ctx === null || this.incidentBusy) return;
+    this.incidentBusy = true;
+    try {
+      this.incidentName = await DiagnosticReport.captureIncident(ctx);
+      this.incidentMessage = `保存时间：${new Date().toLocaleString()}\n文件：${this.incidentName}\n位置：应用内故障现场`;
+    } catch (_error) { this.incidentMessage = '保存失败，请重试；已有现场未改变。'; }
+    finally { this.incidentBusy = false; }
+  }
+
+  private async exportIncident(): Promise<void> {
+    const ctx = this.context;
+    if (ctx === null || this.incidentBusy) return;
+    this.incidentBusy = true;
+    try {
+      if (await DiagnosticReport.exportIncident(ctx, this.incidentName)) this.incidentMessage = `已导出所保存的现场：${this.incidentName}`;
+    } catch (_error) { this.incidentMessage = '导出失败，请确认已保存现场后重试。'; }
+    finally { this.incidentBusy = false; }
+  }
+
+  @Builder
+  IncidentCapture() {
+    Column({ space: 8 }) {
+      Button(this.incidentBusy ? '正在处理…' : '保存故障现场').width('100%')
+        .enabled(!this.incidentBusy).onClick(() => { this.saveIncident(); })
+      if (this.incidentName.length > 0) {
+        Button('导出已保存的现场').width('100%').enabled(!this.incidentBusy)
+          .onClick(() => { this.exportIncident(); })
+      }
+      if (this.incidentMessage.length > 0) { Text(this.incidentMessage).fontSize(12).width('100%') }
+      else if (this.incidentName.length > 0) { Text(`应用内故障现场：${this.incidentName}`).fontSize(12).width('100%') }
+    }.width('100%')
   }
 
   @Builder
@@ -1236,6 +1301,7 @@ struct Index {
           }.width('100%')
           if (this.dualChannel) { this.ChannelSelector() }
           this.TrafficCard()
+          this.IncidentCapture()
           this.NetworkHealthPanel()
           if (this.subscriptionHint.length > 0) {
             Text(this.subscriptionHint).fontSize(12)
@@ -1257,6 +1323,7 @@ struct Index {
         Scroll() {
           Column({ space: 24 }) {
             this.StatusControl()
+            this.IncidentCapture()
             this.TrafficCard()
             if (this.dualChannel) { this.RolePicker(true) }
             if (this.dualChannel) { this.RolePicker(false); this.ChannelSelector() }

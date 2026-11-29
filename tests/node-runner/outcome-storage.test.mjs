@@ -11,7 +11,7 @@ const mocks={'@kit.AbilityKit':{},'@kit.ArkTS':{util},'@kit.CoreFileKit':{fileIo
  'core/XrayRuntime.ets':{DATAPLANE_STATUS_FILE:'dataplane-status.json',NODE_META_FILE:'node-meta.json',XRAY_CONFIG_FILE:'xray-config.json',parseNodeMeta:()=>({})},
  'services/PlatformOperations.ets':{PLATFORM_OPERATIONS_FILE:'platform-operations-v2.json'},
  'services/HuksSecretStore.ets':{HuksSecretStore:{async removeProtected(){if(keyGate)await keyGate.promise;}}},
- 'services/UiFeedback.ets':{UI_FEEDBACK_FILE:'ui-feedback.json'},'services/RuntimeJournal.ets':{JOURNAL_FILES:[]},
+ 'services/UiFeedback.ets':{UI_FEEDBACK_FILE:'ui-feedback.json'},'services/RuntimeJournal.ets':{LIFECYCLE_FILES:[],JOURNAL_FILES:[]},
  'services/EventStore.ets':{EVENTS_FILE:'events.json',EVENT_HEAD_FILE:'head.json',EVENT_SNAPSHOT_FILE:'snap.json'}};
 const load=makeLoader(mocks),S=load('services/StatusStore.ets').StatusStore,N=load('services/NodeStore.ets').NodeStore,D=load('services/DataManagement.ets').DataManagement;
 const Gate=load('services/LifecycleGate.ets').LIFECYCLE_GATE;

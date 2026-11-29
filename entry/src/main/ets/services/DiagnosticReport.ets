@@ -14,6 +14,7 @@ import { NodeStore } from './NodeStore';
 import { StatusStore } from './StatusStore';
 import { RuntimeJournal } from './RuntimeJournal';
 import { serializeStatus } from '../net/DataplaneStatus';
+import { fileIo, picker } from '@kit.CoreFileKit';
 
 export const FALLBACK_APP_VERSION: string = 'unknown-version';
 export const REPORT_PREFIX: string = 'diagnostic-report-';
@@ -22,7 +23,7 @@ export const INCIDENT_PREFIX: string = 'incident-report-';
 const MAX_SAVED_REPORTS: number = 5;
 
 // 命中这些键名的值一律替换为 ***（凭据/令牌类字段）。
-const SCRUB_KEYS: Array<string> = ['password', 'uuid', 'ssk', 'secret', 'token', 'pwd', 'passphrase', 'cookie', 'authorization'];
+const SCRUB_KEYS: Array<string> = ['password', 'uuid', 'ssk', 'secret', 'token', 'pwd', 'passphrase', 'cookie', 'authorization', 'body', 'verificationcode'];
 
 export class DiagnosticCheck {
   name: string = '';
@@ -33,6 +34,9 @@ export class DiagnosticCheck {
 }
 
 export class DiagnosticReport {
+  private static capturing: boolean = false;
+  private static lastNameTime: number = 0;
+
   /** 读取应用版本名；失败回退硬编码常量。 */
   static async appVersion(): Promise<string> {
     try {
@@ -48,7 +52,7 @@ export class DiagnosticReport {
   }
 
   /** 组装报告对象（已脱敏）。 */
-  static async build(context: common.Context, checks: Array<DiagnosticCheck>): Promise<Record<string, Object>> {
+  static async build(context: common.Context, checks: Array<DiagnosticCheck>, fullErrors: boolean = false): Promise<Record<string, Object>> {
     const status = StatusStore.readStatus(context);
     const ledger = EventStore.load(context);
     const events = ledger.seq >= 0 && ledger.events.length > REPORT_EVENT_LIMIT
@@ -90,7 +94,7 @@ export class DiagnosticReport {
     const doc: Record<string, Object> = {};
     doc['v'] = 2;
     doc['time'] = Date.now();
-    doc['appVersion'] = await DiagnosticReport.appVersion();
+    doc['appVersion'] = FALLBACK_APP_VERSION;
     doc['buildSourceIdentity'] = BuildIdentity.source(context);
     doc['ownerBuildMatchesPackage'] = status.buildSourceIdentity === BuildIdentity.source(context) && status.buildSourceIdentity.length > 0;
     doc['sanitized'] = true;
@@ -111,8 +115,19 @@ export class DiagnosticReport {
     };
     doc['snapshotFreshness'] = freshness;
     doc['runtimeJournal'] = RuntimeJournal.read(context);
-    doc['errorJournal'] = ErrorJournal.read(context);
-    doc['systemExitEvents'] = SystemExitEvidence.read(context);
+    doc['lifecycleJournal'] = RuntimeJournal.read(context, true);
+    const errors = ErrorJournal.read(context, fullErrors);
+    const errorRows = Array.isArray(errors['records']) ? errors['records'] as Array<Record<string, Object>> : [];
+    let errorFirst = 0; let errorLast = 0;
+    errorRows.forEach((row: Record<string, Object>) => {
+      const at = row['at'];
+      if (typeof at === 'number') { if (errorFirst === 0 || at < errorFirst) errorFirst = at; if (at > errorLast) errorLast = at; }
+    });
+    errors['first'] = errorFirst; errors['last'] = errorLast;
+    errors['missingOrEmpty'] = errorRows.length === 0;
+    errors['capacityMayEvictEarly'] = true;
+    doc['errorJournal'] = DiagnosticReport.scrub(errors);
+    doc['systemExitEvents'] = SystemExitEvidence.read(context, fullErrors);
     doc['layerEvidence'] = safeLayerRecord(StatusStore.readText(context, LAYERS_FILE));
     doc['targetBusiness'] = businessObservation(StatusStore.readText(context, BUSINESS_FILE), status.generation,
       status.sessionRevision, Date.now());
@@ -131,23 +146,57 @@ export class DiagnosticReport {
       '仅记录穿山甲自身可见的运行元数据；不是微信或其他应用的内部日志。',
       '不记录聊天、请求正文、访问域名/IP、账号、密码或订阅地址；不解密流量。',
       'App 分流关闭时没有逐 App 结果；聚合正常不能证明某个 App 正常，也不能排除某条连接失败。',
-      '运行指标最多保留 48 小时 / 4 MiB；错误日志独立保留 32 MiB，容量满后轮换。休眠或进程未运行时可能有缺口。',
-      '日志只覆盖功能启用后的实际记录，无法补回此前故障。'
+      '运行日志按 7 天 / 128 MiB 上限保留，容量满可能提前轮换；本报告仅附最近 1000 条且最多读取 4 MiB，完整留存段可通过 USB 取出。错误日志独立保留 32 MiB。休眠或进程未运行时可能有缺口。',
+      '日志只覆盖功能启用后的实际记录，无法补回此前故障；不含逐请求路由或全部原始崩溃日志。'
     ];
     const uiFeedback = StatusStore.readText(context, UI_FEEDBACK_FILE);
     if (uiFeedback.length > 0) {
       try { doc['uiFeedback'] = DiagnosticReport.scrub(JSON.parse(uiFeedback) as Object); } catch (_error) {}
     }
+    doc['appVersion'] = await DiagnosticReport.appVersion();
+    // Structured version/build identity and OS-whitelisted native frames must
+    // remain readable; recursive host redaction would erase versions/library
+    // names. Free-form sources are scrubbed where they enter this document.
     return doc;
+  }
+
+  static async captureIncident(context: common.Context): Promise<string> {
+    if (DiagnosticReport.capturing) throw new Error('正在保存故障现场，请稍候。');
+    DiagnosticReport.capturing = true;
+    const reportedAt = Date.now();
+    try {
+      const doc = await DiagnosticReport.build(context, [], true);
+      const incident: Record<string, Object> = { 'reportedAt': reportedAt, 'note': '用户报告时刻，不代表故障开始时刻。' };
+      doc['incident'] = incident;
+      return DiagnosticReport.write(context, doc, true).split('/').pop() || '';
+    } finally { DiagnosticReport.capturing = false; }
+  }
+
+  static async exportIncident(context: common.UIAbilityContext, name: string): Promise<boolean> {
+    if (!name.startsWith(INCIDENT_PREFIX) || !/^\d+\.json$/.test(name.substring(INCIDENT_PREFIX.length))) throw new Error('没有可导出的故障现场。');
+    const raw = StatusStore.readStrictText(context, name);
+    if (raw.length === 0) throw new Error('已保存的故障现场不存在或无法读取。');
+    const options = new picker.DocumentSaveOptions();
+    options.newFileNames = [`穿山甲-${name}`];
+    const uris = await new picker.DocumentViewPicker(context).save(options);
+    if (uris === undefined || uris.length === 0) return false;
+    const dest = fileIo.openSync(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+    try { fileIo.writeSync(dest.fd, raw); } finally { fileIo.closeSync(dest); }
+    return true;
   }
 
   /** 写入 filesDir/diagnostic-report-<ts>.json，返回文件路径。 */
   static write(context: common.Context, doc: Record<string, Object>, incident: boolean = false): string {
-    const name = `${incident ? INCIDENT_PREFIX : REPORT_PREFIX}${Date.now()}.json`;
+    const prefix = incident ? INCIDENT_PREFIX : REPORT_PREFIX;
+    let stamp = Math.max(Date.now(), DiagnosticReport.lastNameTime + 1);
+    const existing = StatusStore.listNames(context);
+    while (existing.indexOf(`${prefix}${stamp}.json`) >= 0) stamp++;
+    DiagnosticReport.lastNameTime = stamp;
+    const name = `${prefix}${stamp}.json`;
     StatusStore.writeText(context, name, JSON.stringify(doc, null, 2));
     // Reports are independent snapshots, so later reconnects cannot replace their history.
     const names = DiagnosticReport.reportNames(context, incident ? INCIDENT_PREFIX : REPORT_PREFIX);
-    for (let i = MAX_SAVED_REPORTS; i < names.length; i++) {
+    for (let i = incident ? names.length : MAX_SAVED_REPORTS; i < names.length; i++) {
       try { StatusStore.removeFile(context, names[i]); } catch (_error) { /* Saving succeeded; cleanup is best-effort. */ }
     }
     return `${context.filesDir}/${name}`;
@@ -183,7 +232,7 @@ export class DiagnosticReport {
     if (typeof value === 'string') {
       return DiagnosticReport.scrubString(value);
     }
-    if (value instanceof Array) {
+    if (Array.isArray(value)) {
       const out: Array<Object> = [];
       for (let i = 0; i < value.length; i++) {
         out.push(DiagnosticReport.scrub(value[i] as Object));

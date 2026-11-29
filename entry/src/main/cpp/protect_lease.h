@@ -83,18 +83,3 @@ private:
     bool timedOut_ = false;
     State state_ = State::Queued;
 };
-
-// Every successful TSFN acquire is paired, including allocation/dup failures.
-// On napi_closing the caller must abandon the handle, per Node-API semantics.
-class ProtectCallbackLease {
-public:
-    using Release = void (*)(void*);
-    ProtectCallbackLease(void* handle, Release release) : handle_(handle), release_(release) {}
-    ~ProtectCallbackLease() { if (handle_ && release_) release_(handle_); }
-    void Closing() { handle_ = nullptr; }
-    ProtectCallbackLease(const ProtectCallbackLease&) = delete;
-    ProtectCallbackLease& operator=(const ProtectCallbackLease&) = delete;
-private:
-    void* handle_;
-    Release release_;
-};

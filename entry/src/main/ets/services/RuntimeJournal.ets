@@ -5,27 +5,38 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 // runtime flight recorder used only by the VPN process; it is not a UI event
 // history and must never become one.
 export const JOURNAL_FILES: Array<string> = [
-  'runtime-journal.jsonl', 'runtime-journal.1.jsonl',
-  'runtime-journal.2.jsonl', 'runtime-journal.3.jsonl'
+  'runtime-journal.jsonl', 'runtime-journal.1.jsonl', 'runtime-journal.2.jsonl', 'runtime-journal.3.jsonl',
+  'runtime-journal.4.jsonl', 'runtime-journal.5.jsonl', 'runtime-journal.6.jsonl', 'runtime-journal.7.jsonl',
+  'runtime-journal.8.jsonl', 'runtime-journal.9.jsonl', 'runtime-journal.10.jsonl', 'runtime-journal.11.jsonl',
+  'runtime-journal.12.jsonl', 'runtime-journal.13.jsonl', 'runtime-journal.14.jsonl', 'runtime-journal.15.jsonl'
+];
+// UI transitions have one writer in a separate process. Keep their rotation
+// separate from the VPN journal so a UI append cannot race a VPN rename.
+export const LIFECYCLE_FILES: Array<string> = [
+  'runtime-lifecycle.jsonl', 'runtime-lifecycle.1.jsonl',
+  'runtime-lifecycle.2.jsonl', 'runtime-lifecycle.3.jsonl'
 ];
 
-const RETENTION_MS: number = 48 * 60 * 60 * 1000;
-const CAPACITY_BYTES: number = 4 * 1024 * 1024;
+const RETENTION_MS: number = 7 * 24 * 60 * 60 * 1000;
+const CAPACITY_BYTES: number = 128 * 1024 * 1024;
 const SEGMENT_BYTES: number = CAPACITY_BYTES / JOURNAL_FILES.length;
+// Reports are a bounded recent view; USB collection retrieves all raw segments.
+const REPORT_READ_BYTES: number = 4 * 1024 * 1024;
+const REPORT_RECORD_LIMIT: number = 1000;
 const MAX_LINE_BYTES: number = 8 * 1024;
 const SAMPLE_MS: number = 30 * 1000;
 
 const PHASES: Array<string> = ['IDLE', 'STARTING', 'VPN_CREATED', 'PROBE_SNIFFING',
   'CORE_RUNNING', 'FORWARDER_RUNNING', 'CANARY_OK', 'UNPROVEN', 'DEGRADED_UNPROVEN',
   'DEGRADED', 'RECONNECTING', 'ERROR', 'STOPPED', 'STALE', 'POISONED'];
-const EVENT_KINDS: Array<string> = ['canary', 'net', 'recover-begin', 'recover-end', 'session-start', 'session-stop'];
+const EVENT_KINDS: Array<string> = ['canary', 'net', 'recover-begin', 'recover-end', 'session-start', 'session-stop', 'network-check', 'lifecycle'];
 const STATUS_BOOLEANS: Array<string> = ['vpnCreated', 'tunFdValid', 'tunReceiving', 'dnsOk',
   'forwarderOk', 'protectOk', 'nodeTcpOk', 'canaryOk', 'socksCanaryOk', 'directOk', 'proxyOk',
   'nativePoisoned', 'desiredRunning', 'probePending', 'selfProbe', 'fetchDnsOk', 'xrayRunning'];
 const STATUS_NUMBERS: Array<string> = ['tunRxBytes', 'tunTxBytes', 'tunRxPackets', 'tunTxPackets',
   'tunDropped', 'uploadBytes', 'downloadBytes', 'reconnectCount', 'evidenceAt', 'probeRevision',
   'probeEpoch', 'commandEpoch', 'lastReachableAt', 'healthCheckedAt', 'healthRevision',
-  'fetchGoogleHttp', 'fetchDirectHttp'];
+  'fetchGoogleHttp', 'fetchDirectHttp', 'networkEpoch', 'networkChangedAt'];
 // Native output is deliberately not treated as a generic JSON metrics tree.
 const NATIVE_BOOLEANS: Array<string> = ['xrayRunning', 'tunRunning', 'poisoned', 'xrayStarting', 'xrayStopPending'];
 const NATIVE_NUMBERS: Array<string> = ['xrayOwnerSeq', 'protectPending', 'protectQueued', 'protectAcked', 'protectTimeout', 'protectVisible',
@@ -41,10 +52,13 @@ const ROUTING_NUMBERS: Array<string> = ['configuredRules', 'pending', 'queries',
   'rejected', 'ownerQueryFailed', 'identityMismatch', 'overloaded', 'inactive', 'ackFailed', 'tcpQueries', 'udpQueries'];
 const PROTECT_NUMBERS: Array<string> = ['requests', 'invalid', 'unavailable', 'claimRejected', 'apiRejected',
   'apiSucceeded', 'lastErrorCode'];
-const EXTRA_BOOLEANS: Array<string> = ['ok', 'retrying', 'forced', 'netChanged', 'recoveryRequested'];
-const EXTRA_NUMBERS: Array<string> = ['attempt', 'exitCode', 'latencyMs', 'retryCount', 'errorCode'];
+const EXTRA_BOOLEANS: Array<string> = ['ok', 'retrying', 'forced', 'netChanged', 'recoveryRequested', 'foreground', 'screenOff'];
+const EXTRA_NUMBERS: Array<string> = ['attempt', 'exitCode', 'latencyMs', 'retryCount', 'errorCode', 'netId', 'bearerType', 'recoveryMs'];
 const EXTRA_ENUMS: Array<string> = ['ok', 'failed', 'timeout', 'start', 'stop', 'restart', 'reconnect', 'applied',
-  'invalid', 'unavailable', 'claim-rejected', 'api-rejected', 'available', 'lost', 'changed'];
+  'invalid', 'unavailable', 'claim-rejected', 'api-rejected', 'available', 'lost', 'changed',
+  'latest-network', 'supervisor-session', 'network-still-usable', 'supervisor', 'canary-native-dead',
+  'node-address-refresh', 'node-failover', 'ui-created', 'ui-foreground', 'ui-background', 'ui-destroyed',
+  'screen-on', 'screen-off', 'recover-begin', 'recover-end', 'recover-error', 'recovery-budget', 'background-task-unavailable', 'notification-check'];
 
 export class RuntimeJournal {
   private static lastSampleAt: Record<string, number> = {};
@@ -84,67 +98,62 @@ export class RuntimeJournal {
       const record = RuntimeJournal.baseRecord(status, native);
       record['kind'] = kind;
       RuntimeJournal.copyExtra(record, extra);
-      RuntimeJournal.append(context, record);
+      RuntimeJournal.append(context, record, kind === 'lifecycle');
     } catch (error) {
       RuntimeJournal.failedWrites[context.filesDir] = true;
     }
   }
 
-  static read(context: common.Context): Record<string, Object> {
+  static read(context: common.Context, lifecycle: boolean = false): Record<string, Object> {
     const out: Record<string, Object> = {};
     const records: Array<Record<string, Object>> = [];
-    let corruptLines = 0;
-    let expiredLines = 0;
-    let foundFiles = 0;
-    let oldest: number = 0;
-    let newest: number = 0;
+    let corruptLines = 0; let expiredLines = 0; let foundFiles = 0;
+    let oldest = 0; let newest = 0; let bytesRead = 0; let limited = false;
     const cutoff = Date.now() - RETENTION_MS;
-    for (let i = JOURNAL_FILES.length - 1; i >= 0; i--) {
-      const path = RuntimeJournal.path(context, JOURNAL_FILES[i]);
+    const names = lifecycle ? LIFECYCLE_FILES : JOURNAL_FILES;
+    // Newest first, reading at most four MiB, never loading a week into RAM.
+    for (let i = 0; i < names.length; i++) {
+      const path = RuntimeJournal.path(context, names[i]);
       try {
-        if (!fs.accessSync(path)) {
-          continue;
-        }
+        if (!fs.accessSync(path)) continue;
         foundFiles++;
-        const lines = fs.readTextSync(path).split('\n');
-        for (let p = 0; p < lines.length; p++) {
-          const line = lines[p];
-          if (line.length === 0) {
-            continue;
-          }
+        if (bytesRead >= REPORT_READ_BYTES || records.length >= REPORT_RECORD_LIMIT) { limited = true; break; }
+        const size = fs.statSync(path).size;
+        const length = Math.min(size, REPORT_READ_BYTES - bytesRead);
+        const offset = Math.max(0, size - length);
+        const text = fs.readTextSync(path, { offset: offset, length: length });
+        bytesRead += length;
+        const lines = text.split('\n');
+        // A tail read may begin in the middle of a record, not a corrupt line.
+        const firstLine = offset > 0 ? 1 : 0;
+        for (let p = lines.length - 1; p >= firstLine; p--) {
+          if (lines[p].length === 0) continue;
+          if (records.length >= REPORT_RECORD_LIMIT) { limited = true; break; }
           try {
-            const item = RuntimeJournal.filterDiskRecord(JSON.parse(line) as Record<string, Object>);
+            const item = RuntimeJournal.filterDiskRecord(JSON.parse(lines[p]) as Record<string, Object>);
             const at = item['at'];
-            if (typeof at !== 'number' || at > Date.now() + 60000) {
-              corruptLines++;
-              continue;
-            }
+            if (typeof at !== 'number' || at > Date.now() + 60000) { corruptLines++; continue; }
             if (at < cutoff) { expiredLines++; continue; }
             records.push(item);
             if (oldest === 0 || at < oldest) oldest = at;
             if (at > newest) newest = at;
-          } catch (error) {
-            corruptLines++;
-          }
+          } catch (_error) { corruptLines++; }
         }
-      } catch (error) {
-        out['readFailed'] = true;
-      }
+        if (offset > 0) limited = true;
+      } catch (_error) { out['readFailed'] = true; }
     }
-    out['records'] = records;
-    out['first'] = oldest;
-    out['last'] = newest;
-    out['count'] = records.length;
-    out['retentionHours'] = 48;
-    out['capacityBytes'] = CAPACITY_BYTES;
-    out['segmentBytes'] = SEGMENT_BYTES;
-    out['missing'] = foundFiles === 0;
-    out['corruptLines'] = corruptLines;
-    out['expiredLines'] = expiredLines;
+    records.reverse();
+    out['records'] = records; out['first'] = oldest; out['last'] = newest; out['count'] = records.length;
+    out['retentionHours'] = 168;
+    out['capacityBytes'] = lifecycle ? 4 * 1024 * 1024 : CAPACITY_BYTES;
+    out['segmentBytes'] = lifecycle ? 1024 * 1024 : SEGMENT_BYTES;
+    out['reportLimited'] = limited; out['reportRecordLimit'] = REPORT_RECORD_LIMIT;
+    out['reportReadBytes'] = bytesRead;
+    out['historyScope'] = 'recent-report-window; USB collector retrieves all retained segments';
+    out['missing'] = foundFiles === 0; out['corruptLines'] = corruptLines; out['expiredLines'] = expiredLines;
     if (RuntimeJournal.failedWrites[context.filesDir] === true) out['writeFailedCurrentProcess'] = true;
     out['writeFailureVisibility'] = 'current-process-only';
-    out['writeFailureCoverage'] = 'prior-process-failures-unknown';
-    out['capacityMayEvictEarly'] = true;
+    out['writeFailureCoverage'] = 'prior-process-failures-unknown'; out['capacityMayEvictEarly'] = true;
     return out;
   }
 
@@ -216,38 +225,42 @@ export class RuntimeJournal {
     }
   }
 
-  private static append(context: common.Context, record: Record<string, Object>): void {
+  private static append(context: common.Context, record: Record<string, Object>, lifecycle: boolean = false): void {
     // A leading delimiter also isolates a prior crash's partial trailing line.
     const text = '\n' + JSON.stringify(record) + '\n';
     if (text.length > MAX_LINE_BYTES) return;
-    RuntimeJournal.expireWholeSegments(context, false);
-    const active = RuntimeJournal.path(context, JOURNAL_FILES[0]);
+    const names = lifecycle ? LIFECYCLE_FILES : JOURNAL_FILES;
+    const segmentBytes = lifecycle ? 1024 * 1024 : SEGMENT_BYTES;
+    RuntimeJournal.expireWholeSegments(context, false, names);
+    const active = RuntimeJournal.path(context, names[0]);
     const size = fs.accessSync(active) ? fs.statSync(active).size : 0;
-    if (size > 0 && size + text.length > SEGMENT_BYTES) RuntimeJournal.rotate(context);
+    if (size > 0 && size + text.length > segmentBytes) RuntimeJournal.rotate(context, names);
     const file = fs.openSync(active, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.APPEND);
     try { fs.writeSync(file.fd, text); fs.fsyncSync(file.fd); } finally { fs.closeSync(file); }
   }
 
-  private static rotate(context: common.Context): void {
-    RuntimeJournal.expireWholeSegments(context, true);
-    try { const oldest = RuntimeJournal.path(context, JOURNAL_FILES[3]); if (fs.accessSync(oldest)) fs.unlinkSync(oldest); } catch (error) {}
-    for (let i = JOURNAL_FILES.length - 2; i >= 0; i--) {
-      const from = RuntimeJournal.path(context, JOURNAL_FILES[i]);
-      const to = RuntimeJournal.path(context, JOURNAL_FILES[i + 1]);
+  private static rotate(context: common.Context, names: Array<string>): void {
+    RuntimeJournal.expireWholeSegments(context, true, names);
+    try { const oldest = RuntimeJournal.path(context, names[names.length - 1]); if (fs.accessSync(oldest)) fs.unlinkSync(oldest); } catch (error) {}
+    for (let i = names.length - 2; i >= 0; i--) {
+      const from = RuntimeJournal.path(context, names[i]);
+      const to = RuntimeJournal.path(context, names[i + 1]);
       if (fs.accessSync(from)) fs.renameSync(from, to);
     }
   }
 
-  private static expireWholeSegments(context: common.Context, force: boolean): void {
-    const key = context.filesDir;
+  private static expireWholeSegments(context: common.Context, force: boolean, names: Array<string>): void {
+    const key = `${context.filesDir}/${names[0]}`;
     if (!force && RuntimeJournal.lastCleanupAt[key] !== undefined && Date.now() - RuntimeJournal.lastCleanupAt[key] < 60 * 60 * 1000) return;
     RuntimeJournal.lastCleanupAt[key] = Date.now();
     const cutoff = Date.now() - RETENTION_MS;
-    for (let i = 0; i < JOURNAL_FILES.length; i++) {
-      const path = RuntimeJournal.path(context, JOURNAL_FILES[i]);
+    for (let i = 0; i < names.length; i++) {
+      const path = RuntimeJournal.path(context, names[i]);
       try {
         if (!fs.accessSync(path)) continue;
-        const lines = fs.readTextSync(path).split('\n');
+        const size = fs.statSync(path).size;
+        const offset = Math.max(0, size - MAX_LINE_BYTES * 2);
+        const lines = fs.readTextSync(path, { offset: offset, length: size - offset }).split('\n');
         let newest = 0;
         for (let p = 0; p < lines.length; p++) {
           try { const item = JSON.parse(lines[p]) as Record<string, Object>; const at = item['at']; if (typeof at === 'number' && at > newest) newest = at; } catch (error) {}

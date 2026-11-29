@@ -148,7 +148,8 @@ const fixtureOutbound=JSON.stringify({protocol:'trojan',settings:{servers:[{addr
   streamSettings:{network:'tcp',security:'tls',tlsSettings:{serverName:'fixture.test',allowInsecure:false}}});
 const node = new catalog.NodeRecord();Object.assign(node,{name:'test-US1',region:catalog.REGION_US,protocol:'trojan',
   server:'fixture.test',port:443,outboundJson:fixtureOutbound});
-let prior={name:'test-US1',usName:'test-US1',ytName:'test-US1'},rankCalls=0;
+let prior={name:'test-US1',usName:'test-US1',ytName:'test-US1',generalNodeId:'test-id',usNodeId:'test-id'};
+let rankCalls=0, selectedUs='test-id', prepared;
 const router=load('services/SplitRouter.ets',{
   './ConnectionPolicy':{CONNECTION_POLICY:{mode(){return 'dual';},autoFailoverEnabled(){return false;}}},
   '../core/ChannelPolicy':load('core/ChannelPolicy.ets'),
@@ -156,16 +157,18 @@ const router=load('services/SplitRouter.ets',{
   '@kit.PerformanceAnalysisKit':{hilog:{info(){},warn(){}}},
   '../net/DataplaneCanary':{async tcpConnectCanary(){rankCalls++;return {ok:true,elapsedMs:10};}},
   './NodeCatalog':catalog,'./NodeStore':{NodeStore:{loadNodes(){return [{...node,id:'test-id',group:''}];},displayName(n){return n.name;},updateLatency(){return true;}}},
-  './SettingsStore':{SettingsStore:{load(){return {chatgptNodeId:'',generalNodeId:'',routeMode:'rule',failoverGroup:'',failoverEnabled:true};}}},
-  './StatusStore':{OUTBOUND_FILE:'outbound.json',StatusStore:{readNodes(){return [node];},readNodeMeta(){return prior;},writeText(){},writeNodeMeta(){},writeNodeMetaStaging(){}}},
+  './SettingsStore':{SettingsStore:{load(){return {chatgptNodeId:selectedUs,generalNodeId:'',routeMode:'rule',failoverGroup:'',failoverEnabled:true};}}},
+  './StatusStore':{OUTBOUND_FILE:'outbound.json',StatusStore:{readNodes(){return [node];},readNodeMeta(){return prior;},writeText(_context,file,value){if(file==='outbound.json')prepared=JSON.parse(value);},writeNodeMeta(){},writeNodeMetaStaging(){}}},
   '../core/UserRuleMap':load('core/UserRuleMap.ets'), './UserRuleStore':{UserRuleStore:{enabledRoutes(){return [];}}},
   './AppRouteStore':{AppRouteStore:{load(){return {version:1,enabled:false,rules:[]};}}},
   '../core/AppRoutePayload':{AppRoutePayload:class { constructor(){this.config={version:1,enabled:false,rules:[]};this.nodes=[];} },AppNodeOutbound:class {}}
 });
-await router.prepareSingleProxy({});assert.equal(rankCalls,0,'valid existing selection must bypass foreground ranking');
-prior={name:'removed',usName:'removed',ytName:'removed'};
-await router.prepareSingleProxy({});assert.equal(rankCalls,1,'missing existing selection still ranks available catalog');
-console.log('PASS actual selection router: reuse valid current nodes; rank on missing or first selection');
+await router.prepareSingleProxy({});assert.equal(rankCalls,0,'pin and valid general ID bypass ranking');
+assert.equal(prepared.usCandidates,undefined);
+selectedUs='';
+await router.prepareSingleProxy({});assert.equal(rankCalls,1,'automatic US selection screens fresh candidates even when the previous ID is still present');
+assert.deepEqual(prepared.usCandidates,['test-id']);
+console.log('PASS actual selection router: reuse valid general IDs, preserve pins, screen fresh US auto candidates');
 const probeStatus = liveStatus();
 probeStatus.probeGoogleUrl = 'http://example.test/google';
 probeStatus.probeDirectUrl = 'https://example.test/direct';

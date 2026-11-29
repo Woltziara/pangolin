@@ -34,7 +34,7 @@ export class ErrorJournal {
     const stack = typeof value['stack'] === 'string' ? value['stack'] as string : '';
     ErrorJournal.record('error', component, message, stack);
   }
-  static read(context: common.Context): Record<string, Object> {
+  static read(context: common.Context, fullRetained: boolean = false): Record<string, Object> {
     const records: Record<string, Object>[] = [];
     let corrupt = 0;
     let bytes = 0;
@@ -49,7 +49,7 @@ export class ErrorJournal {
           if (lines[p].trim().length === 0) continue;
           try {
             const row = JSON.parse(lines[p]) as Record<string, Object>;
-            if (row['schema'] === 1 && typeof row['at'] === 'number' && typeof row['message'] === 'string') { total++; records.push(row); if (records.length > 500) records.shift(); }
+            if (row['schema'] === 1 && typeof row['at'] === 'number' && typeof row['message'] === 'string') { total++; records.push(row); if (!fullRetained && records.length > 500) records.shift(); }
             else corrupt++;
           } catch (_error) { corrupt++; }
         }
@@ -57,6 +57,7 @@ export class ErrorJournal {
     }
     return { 'records': records, 'count': records.length, 'totalRecords': total, 'omittedFromReport': total - records.length, 'corruptLines': corrupt, 'bytes': bytes,
       'capacityBytes': 32 * 1024 * 1024, 'retention': 'until-capacity-rollover', 'captures': 'warn/error/fatal and global exceptions',
-      'returnedLimit': 500, 'limits': 'Abrupt process death or storage failure can prevent an append; OS crash evidence is collected separately.' };
+      'returnedLimit': fullRetained ? -1 : 500, 'fullRetained': fullRetained,
+      'limits': 'Abrupt process death or storage failure can prevent an append; OS crash evidence is collected separately.' };
   }
 }

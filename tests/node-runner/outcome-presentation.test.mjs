@@ -20,7 +20,7 @@ const page=uiMethods('Index','Index',['liveStatus','refresh','refreshSafe','upda
  STALE_STATUS_MS:25000,CONNECTION_POLICY:{mode:()=> 'single'},StatusStore:Store,
  RESTORE_CHECK_FAILED:'连接已启动，但网络检测未通过；请检查当前节点。',
  pangolinState:ok=>ok?'connected':'warning',PROBE_SELF_CHECK:{lastReturnAt:()=>returnedAt},
- SettingsStore:{load:()=>({})},NodeStore:{loadNodes(){if(badCatalog)throw Error('I/O');return [];}},AppliedPolicy:{matches:()=>true,current:()=>null}});
+ loadNodeSourceLabels:()=>({}),SettingsStore:{load:()=>({})},NodeStore:{loadNodes(){if(badCatalog)throw Error('I/O');return [];}},AppliedPolicy:{matches:()=>true,current:()=>null}});
 Object.assign(page,{context:{},activeTab:3,statusSyncing:false,networkChecking:false,testing:false,busy:false,operationError:'',networkResultIdentity:'',previousTraffic:null,trafficSamples:[],trafficUploadRate:'0 B/s',trafficDownloadRate:'0 B/s',lastReceiveAt:0,refreshCount:0,pageRevision:0,canStart:()=>true,makeHint:()=>'',refreshNodeSpeed(){},makeModeLine:()=>'',makeFailoverText:()=>'',makePrepareHint:()=>'',synchronizeStatus(){inspections++;}});
 page.refresh();assert.equal(page.honestLabel,'网络正常');assert.equal(page.petState,'connected');assert(page.networkCheckText.includes('海外'));
 page.operationError='连接已启动，但网络检测未通过；请检查当前节点。';

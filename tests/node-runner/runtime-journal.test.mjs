@@ -10,7 +10,7 @@ const name=p=>p.split('/').at(-1);
 const fs={
   OpenMode:{WRITE_ONLY:1,CREATE:2,APPEND:4},
   accessSync(p){return files.has(name(p));},
-  readTextSync(p){if(fail)throw Error('denied'); const v=files.get(name(p));if(v===undefined)throw Error('missing');return v;},
+  readTextSync(p,opts){if(fail)throw Error('denied'); const v=files.get(name(p));if(v===undefined)throw Error('missing');return opts?v.slice(opts.offset||0,(opts.offset||0)+(opts.length===undefined?v.length:opts.length)):v;},
   statSync(p){const v=files.get(name(p));if(v===undefined)throw Error('missing');return {size:v.length};},
   openSync(p,mode){if(fail)throw Error('denied');const n=name(p);if(!(mode&4))files.set(n,'');const fd=nextFd++;handles.set(fd,n);return {fd};},
   writeSync(fd,text){if(fail)throw Error('denied');const n=handles.get(fd);files.set(n,(files.get(n)||'')+String(text));},
@@ -51,17 +51,25 @@ J.event(ctx,'tick',status(),native(),{outcome:'ok'});assert.equal(J.read(ctx).co
 now+=1_000;const flowing=status('g2','CORE_RUNNING');flowing.tunRxBytes=999999;J.sample(ctx,flowing,native());assert.equal(J.read(ctx).count,4);
 J.sample(ctx,flowing,native(false,2));assert.equal(J.read(ctx).count,5);
 
-// Oversized rotations use fixed names and never exceed four one-MiB segments.
+// Oversized rotations use fixed names and retain a week at the observed sampling volume inside the larger fixed capacity.
 reset();const huge={generation:'g',phase:'STARTING',sessionRevision:1,tunRxBytes:1};
-for(let i=0;i<4000;i++){now+=31_000;huge.tunRxBytes=i;J.sample(ctx,huge,native());}
-assert(files.size<=4);assert([...files.values()].reduce((n,v)=>n+v.length,0)<=4*1024*1024);
+for(let i=0;i<20160;i++){now+=30_000;huge.tunRxBytes=i;J.sample(ctx,huge,native());}
+assert(files.size<=16);assert([...files.values()].reduce((n,v)=>n+v.length,0)<=128*1024*1024);
 assert(files.has('runtime-journal.1.jsonl'),'at least one real rotation archives the active segment');
+const retained=[...files.values()].flatMap(v=>v.split('\n').filter(Boolean).map(JSON.parse));
+assert(retained.at(-1).at-retained[0].at>=6.9*24*3600*1000,'observed-sized snapshots retain a week');
+readWeek();
+function readWeek(){const report=J.read(ctx);assert(report.count<=1000);assert(report.reportLimited);assert(report.reportReadBytes<=4*1024*1024);assert.equal(report.retentionHours,168);}
+// New lifecycle and recovery-reason events survive filtering without arbitrary text.
+J.event(ctx,'lifecycle',{}, {},{reason:'screen-off',screenOff:true,message:'private.example'});
+J.event(ctx,'network-check',{}, {},{reason:'network-still-usable',ok:true});
+const recent=J.read(ctx).records;assert.equal(J.read(ctx,true).records.at(-1)['x.reason'],'screen-off');assert.equal(recent.at(-1)['x.reason'],'network-still-usable');
 
 // A bad or partial line is counted but good records after it remain readable.
 reset();J.sample(ctx,status(),native());files.set('runtime-journal.jsonl','{"at":bad}\n'+files.get('runtime-journal.jsonl')+'{"at":');
 let read=J.read(ctx);assert.equal(read.count,1);assert.equal(read.corruptLines,2);
 files.set('runtime-journal.1.jsonl',JSON.stringify({at:now,phase:'STARTING',unknownSecret:'private.example'})+'\n');read=J.read(ctx);assert.equal(read.records[0].unknownSecret,undefined,'disk records are re-filtered before reporting');
-now+=49*60*60*1000;read=J.read(ctx);assert.equal(read.count,0,'read never pretends expired data is retained');assert.equal(read.expiredLines,2);assert.equal(read.retentionHours,48);assert.equal(read.capacityBytes,4*1024*1024);
+now+=169*60*60*1000;read=J.read(ctx);assert.equal(read.count,0,'read never pretends expired data is retained');assert.equal(read.expiredLines,2);assert.equal(read.retentionHours,168);assert.equal(read.capacityBytes,128*1024*1024);
 
 // Writes and reads are both fail-closed and never throw into the VPN path.
 reset();fail=true;assert.doesNotThrow(()=>J.sample(ctx,status(),native()));assert.doesNotThrow(()=>J.event(ctx,'net',status(),native(),{netChanged:true}));

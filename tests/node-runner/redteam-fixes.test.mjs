@@ -749,6 +749,9 @@ function loadVpnAbility(opts = {}) {
     '../services/LatencyProbe', '../services/NodeLatencyTest', '../net/ConnectionHealth', '../net/NodeEndpointProbe']) {
     deps[n] = n === '../core/HevTunConfig' ? { buildHevTunConfigYaml() { return ''; } } : {};
   }
+  deps['../services/NodeCatalog'] = load('services/NodeCatalog.ets', {
+    '../core/BackupSelection': backup, '../core/OutboundReady': ready, '../core/UserRuleMap': require('./build/UserRuleMap.js')
+  });
   deps['../net/NodeAddressResolver'] = { withSystemResolvedNodes: async (config) => config };
   deps['../services/SettingsStore'] = { SettingsStore: { load() { return { failoverGroup: '' }; } } };
   const Vpn = load('vpn/TunnelVpnAbility.ets', deps).default;

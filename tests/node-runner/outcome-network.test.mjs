@@ -39,5 +39,5 @@ probe.stopLoop();owner.routeMode='direct';const oldCount=requests.length;probe.s
 const f=vpnFixture();f.v.onCreate(f.want('network'));await flush(250);f.v.startInFlight=false;
 const seen=[];f.v.requestRecover=r=>seen.push(r);f.v.onNetEvent('available',{netId:1});f.v.onNetEvent('available',{netId:2});const epoch=f.v.status.networkEpoch;
 f.v.onNetEvent('lost',{netId:1});assert.equal(f.v.status.networkEpoch,epoch);f.v.onNetEvent('available',{netId:2});assert.equal(f.v.status.networkEpoch,epoch);
-await f.clock.advance(800);assert.equal(seen.length,1);
+await f.clock.advance(800);assert.equal(seen.length,0,'working path is verified without a rebuild');
 console.log('PASS production network epochs, late receipt exclusion, manual coalescing, no synthetic ChatGPT claim, direct-mode scope, network debounce');

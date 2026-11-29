@@ -24,6 +24,9 @@ export interface NodeMeta {
   hkName: string;
   ytName: string;
   usName: string;
+  nodeId: string;
+  generalNodeId: string;
+  usNodeId: string;
 }
 
 export interface SocksInboundSettings {
@@ -60,7 +63,7 @@ export function newSocksSession(): SocksSession {
   throw new Error(`无法分配本机 SOCKS 端口：${lastError}`);
 }
 
-// routeMode（Phase C 新增，可选尾参）：'rule'（默认，保持既有规则链逐字节不变）、
+// routeMode（可选尾参）：'rule'（默认，国内域名/IP 直连，其余使用通用出口）、
 // 'global'（除局域网/DNS/QUIC 封锁等安全规则外全部走代理，去掉国内直连规则）、
 // 'direct'（全部直连：保持 VPN 在线但不代理，便于快速切回；IPv6 仍按既有防泄漏
 // 设计 blackhole，DNS 劫持仍留在本机）。调用方不传时从 payload 的 routeMode
@@ -200,7 +203,13 @@ export function buildRuntimeXrayConfig(outboundJson: string, socks: SocksSession
   const direct: Record<string, Object> = {};
   direct['tag'] = 'direct';
   direct['protocol'] = 'freedom';
-  direct['settings'] = new EmptyObject();
+  // Sniffing can replace the original IP with a domain. Resolve that domain
+  // through the same DNS policy that answered the app, rather than the system
+  // resolver. Force prevents a failed lookup from silently changing resolvers.
+  // Website DNS is IPv4-only; literal IPv6 destinations remain unchanged.
+  const directSettings: Record<string, Object> = {};
+  directSettings['domainStrategy'] = 'ForceIPv4';
+  direct['settings'] = directSettings;
 
   const block: Record<string, Object> = {};
   block['tag'] = 'block';
@@ -221,9 +230,13 @@ export function buildRuntimeXrayConfig(outboundJson: string, socks: SocksSession
   dnsOutStream['sockopt'] = dnsOutSockopt;
   dnsOut['streamSettings'] = dnsOutStream;
 
-  const outbounds: Object[] = [outbound];
+  // IPIfNonMatch must be allowed to finish its DNS/IP pass before falling
+  // back. Xray uses the first outbound when no routing rule matches, so keep
+  // the selected general channel first in rule mode (including dual mode).
+  const generalFirst: boolean = mode === 'rule' && generalTag === 'proxy-yt';
+  const outbounds: Object[] = [generalFirst ? ytOutbound : outbound];
   if (hasYt) {
-    outbounds.push(ytOutbound);
+    outbounds.push(generalFirst ? outbound : ytOutbound);
   }
   outbounds.push(direct);
   outbounds.push(block);
@@ -371,13 +384,13 @@ export function buildRuntimeXrayConfig(outboundJson: string, socks: SocksSession
   // also dropped browser Google AAAA on X5 (generate_204 暂无响应).
   // Port 53 before private: Android YouTube still queries 192.168.3.1, which
   // would otherwise DIRECT to the LAN resolver and return poisoned answers.
-  // Rule mode, not global: geoip:cn / geosite:cn DIRECT before any QUIC drop,
-  // so mainland UDP/443 is not blackholed. YouTube UDP/443 still blocked
-  // (QUIC-over-trojan spun). YouTube TCP uses proxy-yt (current fastest
-  // node). ChatGPT/Google and the foreign default use the US proxy.
+  // Rule mode keeps domestic TCP/UDP direct. Only YouTube UDP/443 is
+  // blocked; other UDP/443 is not globally blackholed. Explicit service
+  // rules precede the domestic IP pass; the selected general outbound is
+  // the final fallback when neither domain nor IP rules match.
   //
   // Phase C 连接模式（routeMode）：
-  // - 'rule'（默认）：下方规则链与 Phase C 之前逐字节一致。
+  // - 'rule'（默认）：域名未匹配时继续解析并检查国内 IP，最终回退到首个通用出口。
   // - 'global'：保留 DNS 劫持 / IPv6 blackhole / 局域网直连（防回环必须保留）/
   //   YouTube QUIC 封锁，其余全部走代理（去掉 cnDomainRule / cnIpRule，
   //   国内网站会变慢）。
@@ -409,7 +422,7 @@ export function buildRuntimeXrayConfig(outboundJson: string, socks: SocksSession
   } else {
     const chain: Object[] = [
       dnsHijack, dnsInternalProxy, dnsInternalDirect, dummyV6, privateRule, quicRule, youtubeRule,
-      proxyProbeRule, cnDomainRule, cnIpRule, proxyRule
+      proxyProbeRule, cnDomainRule, cnIpRule
     ];
     if (roleRouting) { chain.splice(6, 0, chatgptRule); }
     chain.splice(roleRouting ? 7 : 6, 0, lineHealthRule);
@@ -496,7 +509,10 @@ export function parseNodeMeta(raw: string): NodeMeta {
     split: asBool(parsed['split'], false),
     hkName: asString(parsed['hkName'], ''),
     ytName: asString(parsed['ytName'], ''),
-    usName: asString(parsed['usName'], '')
+    usName: asString(parsed['usName'], ''),
+    nodeId: asString(parsed['nodeId'], ''),
+    generalNodeId: asString(parsed['generalNodeId'], ''),
+    usNodeId: asString(parsed['usNodeId'], '')
   };
   if (meta.ytName.length === 0) {
     meta.ytName = meta.hkName;

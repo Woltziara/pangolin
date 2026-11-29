@@ -9,6 +9,8 @@ import { NativePage } from '../components/NativePage';
 import { common } from '@kit.AbilityKit';
 import { router } from '@kit.ArkUI';
 import { NodeStore, StoredNode } from '../services/NodeStore';
+import { loadNodeSourceLabels, nodeSourceLabel } from '../services/NodeSourceLabels';
+import { REGION_US } from '../services/NodeCatalog';
 import { NODE_LATENCY_TEST, NODE_LATENCY_FILE, NodeLatencyBatch } from '../services/NodeLatencyTest';
 
 type SortKey = 'region' | 'latency' | 'favorite';
@@ -167,13 +169,14 @@ export struct Nodes {
   onRoleChange: () => void = () => {};
   onInteraction: () => void = () => {};
   @State selectedId: string = '';
-  @State chatgptName: string = '';
+  @State usNodeId: string = '';
   @State dualChannel: boolean = false;
-  @State singleName: string = '';
-  @State generalName: string = '';
+  @State singleNodeId: string = '';
+  @State generalNodeId: string = '';
   private nodeScroller: Scroller = new Scroller();
   private detailStack: NavPathStack = new NavPathStack();
   @State nodes: Array<StoredNode> = [];
+  @State sourceLabels: Record<string, string> = {};
   @State search: string = '';
   @State sortKey: SortKey = 'region';
   @State groupFilter: string = '';
@@ -198,12 +201,13 @@ export struct Nodes {
       return;
     }
     this.nodes = NodeStore.loadNodes(ctx);
+    this.sourceLabels = loadNodeSourceLabels(ctx);
     const settings = SettingsStore.load(ctx);
     const meta = StatusStore.readNodeMeta(ctx);
-    this.chatgptName = this.nodes.find((n: StoredNode) => n.id === settings.chatgptNodeId)?.name ?? meta.usName;
+    this.usNodeId = settings.chatgptNodeId || meta.usNodeId;
     this.dualChannel = CONNECTION_POLICY.mode(ctx) === 'dual';
-    this.singleName = this.nodes.find((n: StoredNode) => n.id === settings.singleNodeId)?.name ?? meta.name;
-    this.generalName = this.nodes.find((n: StoredNode) => n.id === settings.generalNodeId)?.name ?? meta.ytName;
+    this.singleNodeId = settings.singleNodeId || meta.nodeId;
+    this.generalNodeId = settings.generalNodeId || meta.generalNodeId;
   }
 
   private async testNodeLatency(): Promise<void> {
@@ -284,8 +288,8 @@ export struct Nodes {
     } else {
       list = list.slice();
       list.sort((a: StoredNode, b: StoredNode): number => {
-        const aUsed = a.name === this.chatgptName || a.name === this.generalName;
-        const bUsed = b.name === this.chatgptName || b.name === this.generalName;
+        const aUsed = this.roles(a).length > 0;
+        const bUsed = this.roles(b).length > 0;
         if (aUsed !== bUsed) { return aUsed ? -1 : 1; }
         if (a.region !== b.region) {
           return a.region < b.region ? -1 : 1;
@@ -449,10 +453,10 @@ export struct Nodes {
   }
 
   private roles(node: StoredNode): string {
-    if (!this.dualChannel) { return node.name === this.singleName ? '单通道选择' : ''; }
+    if (!this.dualChannel) { return node.id === this.singleNodeId ? '单通道选择' : ''; }
     const labels: string[] = [];
-    if (node.name === this.chatgptName) { labels.push('ChatGPT'); }
-    if (node.name === this.generalName) { labels.push('通用'); }
+    if (node.id === this.usNodeId) { labels.push('ChatGPT'); }
+    if (node.id === this.generalNodeId) { labels.push('通用'); }
     return labels.join(' · ');
   }
 
@@ -463,11 +467,24 @@ export struct Nodes {
   private assignRole(chatgpt: boolean): void {
     if (this.context === null || this.selectedId.length === 0) { return; }
     SettingsStore.update(this.context, (settings) => {
-      if (!this.dualChannel) { settings.singleNodeId = this.selectedId; return; }
+      if (!this.dualChannel) { settings.singleNodeId = this.selectedId; settings.singleAutoUs = false; return; }
       settings.selectionMode = SELECT_AUTO;
       settings.manualNodeId = '';
       if (chatgpt) { settings.chatgptNodeId = this.selectedId; }
       else { settings.generalNodeId = this.selectedId; }
+    });
+    this.reload();
+    this.onRoleChange();
+  }
+
+  private selectSingleAuto(usOnly: boolean): void {
+    if (this.context === null) return;
+    const ctx = this.context;
+    const current = SettingsStore.load(ctx);
+    if (current.singleNodeId.length === 0 && current.singleAutoUs === usOnly) return;
+    SettingsStore.update(ctx, (settings) => {
+      settings.singleNodeId = '';
+      settings.singleAutoUs = usOnly;
     });
     this.reload();
     this.onRoleChange();
@@ -481,6 +498,9 @@ export struct Nodes {
           Text(this.shortName(node)).fontSize(16).fontWeight(FontWeight.Medium)
             .fontColor($r('sys.color.ohos_id_color_text_primary'))
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+          Text(nodeSourceLabel(this.sourceLabels, node.sourceId)).fontSize(12).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontColor($r('sys.color.ohos_id_color_text_secondary'))
           if (this.roles(node).length > 0) {
             Text(this.roles(node)).fontSize(13)
               .fontColor($r('sys.color.ohos_id_color_text_primary_activated'))
@@ -518,6 +538,12 @@ export struct Nodes {
           { value: '订阅管理', action: () => { router.pushUrl({ url: 'pages/Subscriptions' }); } }
         ])
       }.width('100%')
+      if (!this.dualChannel && this.nodes.some((node: StoredNode) => node.region === REGION_US)) {
+        Button('自动选节点').buttonStyle(ButtonStyleMode.TEXTUAL).fontSize(13).bindMenu([
+          { value: '自动选择', action: () => { this.selectSingleAuto(false); } },
+          { value: '自动选择美国节点', action: () => { this.selectSingleAuto(true); } }
+        ])
+      }
       if (this.latencyMessage.length > 0) {
         Text(this.latencyMessage).fontSize(12).fontColor($r('sys.color.ohos_id_color_text_secondary')).width('100%')
       }
@@ -539,6 +565,8 @@ export struct Nodes {
       if (this.selected() !== null) {
         Divider()
         Text(this.shortName(this.selected()!)).fontSize(14).width('100%').maxLines(2)
+        Text(nodeSourceLabel(this.sourceLabels, this.selected()!.sourceId)).fontSize(12)
+          .fontColor($r('sys.color.ohos_id_color_text_secondary')).width('100%')
         Flex({ wrap: FlexWrap.Wrap }) {
           if (this.dualChannel) {
             Button('用于 ChatGPT').fontSize(14).margin({ right: 8, bottom: 8 })

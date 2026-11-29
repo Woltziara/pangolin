@@ -57,6 +57,7 @@ export class RunningSnapshot {
     else {
       snap.intent['authorizedRevision'] = Revocations.revision(context);
       snap.intent['singleNodeId'] = settings.singleNodeId;
+      snap.intent['singleAutoUs'] = settings.singleAutoUs === true;
       snap.intent['chatgptNodeId'] = settings.chatgptNodeId;
       snap.intent['generalNodeId'] = settings.generalNodeId;
       snap.intent['failoverEnabled'] = settings.failoverEnabled;

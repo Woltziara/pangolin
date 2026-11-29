@@ -58,6 +58,8 @@
     "abilities": [
       {
         "name": "EntryAbility",
+        "launchType": "singleton",
+        "backgroundModes": ["dataTransfer"],
         "srcEntry": "./ets/entryability/EntryAbility.ets",
         "description": "$string:EntryAbility_desc",
         "icon": "$media:layered_image",

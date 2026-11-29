@@ -207,6 +207,7 @@ static std::mutex g_protectMu;
 static std::vector<std::shared_ptr<ProtectWaiter>> g_protectWaiters;
 static std::mutex g_tsfnMu;
 static napi_threadsafe_function g_protectTsfn = nullptr;
+static uint64_t g_protectCallbackEpoch = 0;
 static std::atomic<int64_t> g_protectQueued{0};
 static std::atomic<int64_t> g_protectAcked{0};
 static std::atomic<int64_t> g_protectTimeout{0};
@@ -281,6 +282,7 @@ void ProtectCallJs(napi_env env, napi_value jsCb, void* context, void* data)
 
 void AbortProtectTsfnLocked()
 {
+    ++g_protectCallbackEpoch;
     {
         std::lock_guard<std::mutex> lock(g_protectMu);
         for (auto it = g_protectWaiters.begin(); it != g_protectWaiters.end();) {
@@ -341,25 +343,15 @@ extern "C" __attribute__((visibility("default"))) int hey_protect_socket(int fd)
         }
         if (socketType == SOCK_DGRAM) { g_protectUdp.fetch_add(1); }
     }
-    napi_threadsafe_function tsfn = nullptr;
+    uint64_t callbackEpoch = 0;
     {
         std::lock_guard<std::mutex> lock(g_tsfnMu);
-        tsfn = g_protectTsfn;
-        if (tsfn != nullptr) {
-            const napi_status acquiredStatus = napi_acquire_threadsafe_function(tsfn);
-            if (acquiredStatus != napi_ok) {
-                if (acquiredStatus == napi_closing) g_protectTsfn = nullptr;
-                tsfn = nullptr;
-            }
+        if (g_protectTsfn == nullptr) {
+            LogWarn(std::string("protect tsfn missing fd=") + std::to_string(fd));
+            return -1;
         }
+        callbackEpoch = g_protectCallbackEpoch;
     }
-    if (tsfn == nullptr) {
-        LogWarn(std::string("protect tsfn missing fd=") + std::to_string(fd));
-        return -1;
-    }
-    ProtectCallbackLease acquired(tsfn, [](void* handle) {
-        napi_release_threadsafe_function(static_cast<napi_threadsafe_function>(handle), napi_tsfn_release);
-    });
     std::shared_ptr<ProtectWaiter> waiter;
     {
         std::lock_guard<std::mutex> lock(g_protectMu);
@@ -368,7 +360,7 @@ extern "C" __attribute__((visibility("default"))) int hey_protect_socket(int fd)
             return -1;
         }
         const int hold = dup(fd);
-        if (hold < 0) return -1; // acquired's destructor releases the TSFN ref.
+        if (hold < 0) return -1;
         try { waiter = std::make_shared<ProtectWaiter>(hold); }
         catch (...) { close(hold); return -1; }
         int32_t token = g_protectSeq.fetch_add(1);
@@ -383,13 +375,19 @@ extern "C" __attribute__((visibility("default"))) int hey_protect_socket(int fd)
     }
     call->fd = waiter->fd; call->token = waiter->token; call->waiter = waiter;
     g_protectQueued.fetch_add(1);
-    const napi_status callSt = napi_call_threadsafe_function(tsfn, call, napi_tsfn_nonblocking);
-    if (callSt != napi_ok) {
-        if (callSt == napi_closing) {
-            acquired.Closing();
-            std::lock_guard<std::mutex> lock(g_tsfnMu);
-            if (g_protectTsfn == tsfn) g_protectTsfn = nullptr;
+    napi_status callSt = napi_closing;
+    {
+        // The initial TSFN reference belongs to this slot. HarmonyOS abort
+        // can destroy it despite outstanding acquire references. Enqueue and
+        // abort therefore share a lock; no worker carries a handle into Wait
+        // or calls release after clear/replacement. The FD lease is separate.
+        std::lock_guard<std::mutex> lock(g_tsfnMu);
+        if (g_protectTsfn != nullptr && callbackEpoch == g_protectCallbackEpoch) {
+            callSt = napi_call_threadsafe_function(g_protectTsfn, call, napi_tsfn_nonblocking);
+            if (callSt == napi_closing) g_protectTsfn = nullptr;
         }
+    }
+    if (callSt != napi_ok) {
         delete call;
         waiter->lease.Retire(); ForgetCompletedProtect(waiter);
         return -1;
@@ -455,6 +453,12 @@ napi_value ClearProtectCallback(napi_env env, napi_callback_info info)
         AbortProtectTsfnLocked();
     }
     return CreateInt32(env, 0);
+}
+
+void CleanupProtectCallback(void*)
+{
+    std::lock_guard<std::mutex> lock(g_tsfnMu);
+    AbortProtectTsfnLocked();
 }
 
 napi_value ClaimProtectFd(napi_env env, napi_callback_info info)
@@ -1932,6 +1936,7 @@ napi_value RecordErrorLog(napi_env env,napi_callback_info info) {
 }
 static napi_value Init(napi_env env, napi_value exports)
 {
+    napi_add_env_cleanup_hook(env, CleanupProtectCallback, nullptr);
     RegisterAppFlowRouter(env, exports);
     napi_property_descriptor desc[] = {
         {"configureErrorLog",nullptr,ConfigureErrorLog,nullptr,nullptr,nullptr,napi_default,nullptr},

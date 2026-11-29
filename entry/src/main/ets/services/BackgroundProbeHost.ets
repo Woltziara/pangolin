@@ -1,29 +1,27 @@
 import { common } from '@kit.AbilityKit';
-import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
+import { BACKGROUND_CONNECTION_GUARD } from './BackgroundConnectionGuard';
 import { PROBE_SELF_CHECK } from './ProbeSelfCheck';
 import { StatusStore } from './StatusStore';
 
-// UI-path checks belong to the visible app. The VPN extension owns its own
-// background SOCKS checks; it must not need a UI DATA_TRANSFER notification.
+// UI HTTP probes stay foreground-only. The independent connection guardian
+// remains active with a visible continuous task while the VPN is requested.
 export class BackgroundProbeHost {
   private foreground: boolean = true;
-  private legacyTaskRetired: boolean = false;
+  private attached: boolean = false;
 
   start(context: common.UIAbilityContext, source: string): void {
-    if (!this.legacyTaskRetired) {
-      this.legacyTaskRetired = true;
-      // Migration cleanup only. Never request a new continuous task or hide
-      // a notification while keeping such a task alive.
-      try { backgroundTaskManager.stopBackgroundRunning(context).catch(() => {}); } catch (_error) {}
-    }
+    if (!this.attached) { this.attached = true; BACKGROUND_CONNECTION_GUARD.attach(context); }
+    if (source === 'Controller.startTunnel') BACKGROUND_CONNECTION_GUARD.arm(context);
     if (source.indexOf('onBackground') >= 0) {
       this.foreground = false;
+      BACKGROUND_CONNECTION_GUARD.setForeground(false);
       PROBE_SELF_CHECK.setForeground(false);
       PROBE_SELF_CHECK.stopLoop();
       return;
     }
     if (source.indexOf('onCreate') >= 0 || source.indexOf('onForeground') >= 0) {
       this.foreground = true;
+      BACKGROUND_CONNECTION_GUARD.setForeground(true);
       PROBE_SELF_CHECK.setForeground(true);
     }
     if (!this.foreground) return;
@@ -33,8 +31,12 @@ export class BackgroundProbeHost {
     if (source.indexOf('onForeground') >= 0) PROBE_SELF_CHECK.tick(context, true).catch(() => {});
   }
 
-  stop(_context: common.UIAbilityContext, source: string): void {
-    if (source.indexOf('onDestroy') >= 0) this.foreground = false;
+  stop(context: common.UIAbilityContext, source: string): void {
+    if (source.indexOf('onDestroy') >= 0) {
+      this.foreground = false; this.attached = false; BACKGROUND_CONNECTION_GUARD.detach(context);
+    } else if (source !== 'Controller.owner-exit' && source !== 'Controller.rebuild') {
+      BACKGROUND_CONNECTION_GUARD.disarm(context);
+    }
     PROBE_SELF_CHECK.stopLoop();
   }
 }

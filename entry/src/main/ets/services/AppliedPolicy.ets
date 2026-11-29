@@ -44,6 +44,7 @@ export class AppliedPolicy {
     record['intendedChatgptNodeId'] = intent !== null ? intent['chatgptNodeId'] : settings.chatgptNodeId;
     record['intendedGeneralNodeId'] = intent !== null ? intent['generalNodeId'] : settings.generalNodeId;
     record['intendedSingleNodeId'] = intent !== null ? intent['singleNodeId'] : settings.singleNodeId;
+    record['intendedSingleAutoUs'] = intent !== null ? intent['singleAutoUs'] === true : settings.singleAutoUs === true;
     record['chatgptNodeId'] = source['usNodeId'] ?? source['chatgptNodeId'] ?? '';
     record['generalNodeId'] = source['ytNodeId'] ?? source['generalNodeId'] ?? '';
     record['channelMode'] = source['channelMode'] ?? 'dual';
@@ -86,7 +87,9 @@ export class AppliedPolicy {
       if (receipt['channelMode'] !== 'single' && receipt['channelMode'] !== 'dual') return false;
       if (receipt['channelMode'] !== mode) return true;
       if (mode === 'single') {
-        return typeof receipt['intendedSingleNodeId'] === 'string' && receipt['intendedSingleNodeId'] !== settings.singleNodeId;
+        return typeof receipt['intendedSingleNodeId'] === 'string' &&
+          (receipt['intendedSingleNodeId'] !== settings.singleNodeId ||
+            (receipt['intendedSingleAutoUs'] === true) !== (settings.singleAutoUs === true));
       }
       return typeof receipt['intendedChatgptNodeId'] === 'string' && typeof receipt['intendedGeneralNodeId'] === 'string' &&
         (receipt['intendedChatgptNodeId'] !== settings.chatgptNodeId || receipt['intendedGeneralNodeId'] !== settings.generalNodeId);
@@ -108,7 +111,8 @@ export class AppliedPolicy {
       ? receipt['appRoutingFingerprint'] as string : AppliedPolicy.defaultAppRoutingFingerprint();
     return receipt['routeMode'] === settings.routeMode &&
       receipt['channelMode'] === mode &&
-      (mode === 'single' ? receipt['intendedSingleNodeId'] === settings.singleNodeId :
+      (mode === 'single' ? receipt['intendedSingleNodeId'] === settings.singleNodeId &&
+        (receipt['intendedSingleAutoUs'] === true) === (settings.singleAutoUs === true) :
         receipt['intendedChatgptNodeId'] === settings.chatgptNodeId &&
         receipt['intendedGeneralNodeId'] === settings.generalNodeId) &&
       JSON.stringify(receipt['userRules']) === JSON.stringify(routesForChannel(UserRuleStore.enabledRoutes(context), mode)) &&

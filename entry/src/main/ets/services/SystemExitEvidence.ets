@@ -1,6 +1,7 @@
 import { AppLog as hilog } from './AppLog';
 import { common } from '@kit.AbilityKit';
 import { hiAppEvent } from '@kit.PerformanceAnalysisKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { StatusStore } from './StatusStore';
 
 export const SYSTEM_EXIT_FILE: string = 'system-exit-events.json';
@@ -39,7 +40,7 @@ export class SystemExitEvidence {
     if (watcher !== null) { try { hiAppEvent.removeWatcher(watcher); } catch (_error) {} }
   }
 
-  static read(context: common.Context): Record<string, Object>[] {
+  static read(context: common.Context, collectAvailableStacks: boolean = false): Record<string, Object>[] {
     try {
       const value = JSON.parse(StatusStore.readText(context, SYSTEM_EXIT_FILE) || '[]') as Object;
       if (!Array.isArray(value)) return [];
@@ -48,7 +49,12 @@ export class SystemExitEvidence {
         if (row === null || typeof row !== 'object') return;
         const safe = SystemExitEvidence.sanitize(row['eventName'] as string, row,
           typeof row['receivedAt'] === 'number' ? row['receivedAt'] as number : 0);
-        if (safe !== null) out.push(safe);
+        if (safe !== null) {
+          if (collectAvailableStacks && (!Array.isArray(safe['nativeFrames']) || (safe['nativeFrames'] as Object[]).length === 0)) {
+            SystemExitEvidence.collectFrames(safe);
+          }
+          out.push(safe);
+        }
       });
       return out;
     } catch (_error) { return []; }
@@ -58,6 +64,9 @@ export class SystemExitEvidence {
     try {
       const row = SystemExitEvidence.sanitize(name, params, Date.now());
       if (row === null) return;
+      // Preserve useful frames while the OS export is still available. Do not
+      // copy memory dumps, registers, request data or arbitrary log contents.
+      SystemExitEvidence.collectFrames(row);
       const rows = SystemExitEvidence.read(context);
       if (rows.some((old: Record<string, Object>) => old['eventName'] === row['eventName'] &&
         old['time'] === row['time'] && old['pid'] === row['pid'] && old['reason'] === row['reason'] &&
@@ -100,6 +109,56 @@ export class SystemExitEvidence {
       });
     }
     row['logFiles'] = files;
+    const frames = params['nativeFrames'];
+    if (Array.isArray(frames)) {
+      row['nativeFrames'] = SystemExitEvidence.safeFrames((frames as Object[])
+        .filter((line: Object) => typeof line === 'string').join('\n'));
+    }
+    const state = params['stackCapture'];
+    if (typeof state === 'string' && ['captured', 'unavailable', 'no-frames', 'no-files'].indexOf(state) >= 0) {
+      row['stackCapture'] = state;
+    }
+    if (params['stackReadBounded'] === true) row['stackReadBounded'] = true;
     return row;
+  }
+
+  private static collectFrames(row: Record<string, Object>): void {
+    const files = row['logFiles'] as string[];
+    const frames: string[] = [];
+    let readable = false;
+    for (let i = 0; i < Math.min(files.length, 2); i++) {
+      try {
+        const text = fs.readTextSync(`/data/storage/el2/log/hiappevent/${files[i]}`, { length: 256 * 1024 });
+        readable = true;
+        SystemExitEvidence.safeFrames(text).forEach((line: string) => { if (frames.length < 160) frames.push(line); });
+      } catch (_error) { /* OS may expire exports or deny access. Keep the gap explicit. */ }
+    }
+    row['nativeFrames'] = frames;
+    row['stackReadBounded'] = true;
+    row['stackCapture'] = frames.length > 0 ? 'captured' : readable ? 'no-frames' : files.length > 0 ? 'unavailable' : 'no-files';
+  }
+
+  private static safeFrames(text: string): string[] {
+    const out: string[] = [];
+    const lines = text.split('\n');
+    for (let i = 0; i < lines.length && out.length < 160; i++) {
+      const line = lines[i].trim();
+      if (/^Reason:Signal:[A-Z0-9_]+\([A-Z0-9_]+\)@0x[0-9a-fA-F]+$/.test(line)) {
+        out.push(line); continue;
+      }
+      const thread = /^Tid:(\d+)(?:,|$)/.exec(line);
+      if (thread !== null) { out.push(`Tid:${thread[1]}`); continue; }
+      // Reconstruct from only the PC and library basename; never retain paths
+      // or arbitrary suffixes that could contain user data.
+      const native = /^#(\d{1,3})\s+pc\s+([0-9a-fA-F]{8,16})\s+.*\/([A-Za-z0-9_.-]+\.so(?:\.\d+)*)(?:\(|\s|$)/.exec(line);
+      if (native !== null) {
+        const build = /\(([a-fA-F0-9]{16,64})\)$/.exec(line);
+        out.push(`#${native[1]} pc ${native[2]} ${native[3]}${build !== null ? ` (${build[1]})` : ''}`); continue;
+      }
+      const saved = /^#\d{1,3} pc [0-9a-fA-F]{8,16} [A-Za-z0-9_.-]+\.so(?:\.\d+)*(?: \([a-fA-F0-9]{16,64}\))?$/.test(line);
+      if (saved) { out.push(line); continue; }
+      if (/^(Fault thread info:|Other thread info:)$/.test(line)) out.push(line);
+    }
+    return out;
   }
 }

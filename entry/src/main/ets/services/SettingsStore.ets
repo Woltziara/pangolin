@@ -27,6 +27,7 @@ export class AppSettings {
   channelMode: string = 'single';
   companionEnabled: boolean = true;
   singleNodeId: string = '';
+  singleAutoUs: boolean = false;
   // 连接模式：rule=按规则分流（默认）/ global=全局代理 / direct=全部直连。
   routeMode: string = ROUTE_RULE;
   // 节点选择：auto=按延迟自动挑选（默认）/ manual=固定节点。
@@ -67,6 +68,7 @@ export class SettingsStore {
       settings.channelMode = parsed['channelMode'] === 'dual' ? 'dual' : 'single';
       settings.companionEnabled = parsed['companionEnabled'] !== false;
       settings.singleNodeId = typeof parsed['singleNodeId'] === 'string' ? parsed['singleNodeId'] as string : settings.manualNodeId;
+      settings.singleAutoUs = parsed['singleAutoUs'] === true && settings.singleNodeId.length === 0;
       const legacyPin = settings.selectionMode === SELECT_MANUAL ? settings.manualNodeId : '';
       settings.chatgptNodeId = typeof parsed['chatgptNodeId'] === 'string' ? parsed['chatgptNodeId'] as string : legacyPin;
       settings.generalNodeId = typeof parsed['generalNodeId'] === 'string' ? parsed['generalNodeId'] as string : legacyPin;
@@ -88,6 +90,7 @@ export class SettingsStore {
     doc['channelMode'] = settings.channelMode === 'dual' ? 'dual' : 'single';
     doc['companionEnabled'] = settings.companionEnabled;
     doc['singleNodeId'] = settings.singleNodeId;
+    doc['singleAutoUs'] = settings.singleAutoUs;
     doc['routeMode'] = normalizeRouteMode(settings.routeMode);
     doc['selectionMode'] = normalizeSelectionMode(settings.selectionMode);
     doc['manualNodeId'] = settings.manualNodeId;

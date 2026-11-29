@@ -6,9 +6,9 @@ import { NativePage } from '../components/NativePage';
 import { common } from '@kit.AbilityKit';
 import { promptAction, router } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
-import { NodeStore, SOURCE_IMPORT, SOURCE_MANUAL, StoredNode } from '../services/NodeStore';
+import { NodeStore, StoredNode } from '../services/NodeStore';
 import { NodeDetailField, NodeDetailSection, buildNodeDetailSections } from '../services/NodeDetailFields';
-import { SubscriptionStore } from '../services/SubscriptionStore';
+import { loadNodeSourceLabels, nodeSourceLabel } from '../services/NodeSourceLabels';
 import { formatDate } from '../services/UiFormat';
 
 const MASKED_VALUE: string = '••••••••';
@@ -44,28 +44,11 @@ export struct NodeDetail {
     for (let i = 0; i < nodes.length; i++) {
       if (nodes[i].id === id) {
         this.node = nodes[i];
-        this.sourceName = this.describeSource(nodes[i]);
+        this.sourceName = nodeSourceLabel(loadNodeSourceLabels(ctx), nodes[i].sourceId);
         return;
       }
     }
     this.notFound = true;
-  }
-
-  private describeSource(node: StoredNode): string {
-    if (node.sourceId === SOURCE_MANUAL) {
-      return '手动添加';
-    }
-    if (node.sourceId === SOURCE_IMPORT) {
-      return '链接导入';
-    }
-    const ctx = this.context;
-    if (ctx !== null) {
-      const sub = SubscriptionStore.findById(ctx, node.sourceId);
-      if (sub !== null) {
-        return `订阅：${sub.name}`;
-      }
-    }
-    return '订阅（已删除）';
   }
 
   private fieldKey(sectionIndex: number, fieldIndex: number): string {

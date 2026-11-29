@@ -18,9 +18,11 @@ import { NODE_LATENCY_TEST } from '../services/NodeLatencyTest';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { connection, vpnExtension, VpnExtensionAbility } from '@kit.NetworkKit';
 import { util, process } from '@kit.ArkTS';
+import { rpc } from '@kit.IPCKit';
 import Want from '@ohos.app.ability.Want';
 import { buildHevTunConfigYaml } from '../core/HevTunConfig';
 import { buildRuntimeXrayConfig, NODE_META_FILE, newSocksSession, parseNodeMeta, SocksSession } from '../core/XrayRuntime';
+import { applyVerifiedUsProxy, buildUsProbeConfig, loadUsProxyCandidates, verifyUsProxyCandidates } from '../services/UsProxySelection';
 import { outboundTimingEvents, chatAppTimingEvents } from '../core/OutboundTiming';
 import { withSystemResolvedNodes } from '../net/NodeAddressResolver';
 import { socksHttpCanary, tcpConnectCanary } from '../net/DataplaneCanary';
@@ -112,6 +114,10 @@ class VpnCommand {
 }
 
 export default class TunnelVpnAbility extends VpnExtensionAbility {
+  private ownerHandle: rpc.RemoteObject = new rpc.RemoteObject('pangolin.vpn.owner');
+
+  onConnect(_want: Want): rpc.IRemoteObject { return this.ownerHandle; }
+
   private vpnConnection: vpnExtension.VpnConnection | null = null;
   private tunFd: number = -1;
   private pendingCreates: number = 0;
@@ -150,6 +156,8 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
   private networkRecoverTimer: number = -1;
   private acceptedNetWatchEpoch: number = 0;
   private lastAvailableNetId: number = -1;
+  private verifiedNetworkEpoch: number = -1;
+  private verifiedNetworkAt: number = 0;
   private addressRefreshAttempted: boolean = false;
   private observedHealthAt: number = 0;
   private healthFailureReceipts: number = 0;
@@ -437,6 +445,8 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
     this.automaticRecoveries = 0; this.recoveryWindowAt = Date.now();
     this.status.networkEpoch += 1; this.status.networkState = 'unknown'; this.status.networkChangedAt = Date.now();
     this.networkWasLost = false;
+    this.networkRefreshPending = false;
+    this.verifiedNetworkEpoch = -1; this.verifiedNetworkAt = 0;
     this.lastAvailableNetId = -1;
     this.addressRefreshAttempted = false;
     this.observedHealthAt = 0;
@@ -902,6 +912,7 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
       const recoveryIntent: Record<string, Object> = {};
       recoveryIntent['authorizedRevision'] = Revocations.revision(this.context);
       recoveryIntent['singleNodeId'] = userSettings.singleNodeId;
+      recoveryIntent['singleAutoUs'] = userSettings.singleAutoUs;
       recoveryIntent['chatgptNodeId'] = userSettings.chatgptNodeId;
       recoveryIntent['generalNodeId'] = userSettings.generalNodeId;
       recoveryIntent['failoverEnabled'] = userSettings.failoverEnabled;
@@ -939,6 +950,21 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
         this.requestCleanup('stale after huks', gen);
         return;
       }
+      const plan = JSON.parse(this.outboundJson) as Record<string, Object>;
+      if (recovery === null && plan['usCandidates'] !== undefined) {
+        const verified = await this.chooseUsProxy(plan, gen, rev, socksPort);
+        if (verified.length === 0 || !this.guard(gen, rev, socksPort, 'us-selection')) return;
+        if (!await this.drainProtect()) throw new Error('美国节点探测的网络操作尚未完成，已中止启动');
+        if (!this.guard(gen, rev, socksPort, 'us-protection-drained')) return;
+        RunningSnapshot.assertAuthorized(this.context, verified, this.recoveryIntent);
+        const metaRaw = StatusStore.readText(this.context, NODE_META_FILE);
+        const verifiedMeta = failoverSplitMeta(metaRaw || '{}', verified);
+        await HuksSecretStore.protectPreparedOutbound(this.context, verified, verifiedMeta,
+          (): boolean => this.guard(gen, rev, socksPort, 'us-selection-commit'));
+        if (!this.guard(gen, rev, socksPort, 'us-selection-persisted')) return;
+        this.outboundJson = verified;
+      }
+      if (recovery === null) RunningSnapshot.assertAuthorized(this.context, this.outboundJson, this.recoveryIntent);
       const activePolicy = JSON.parse(this.outboundJson) as Record<string, Object>;
       this.status.routeMode = typeof activePolicy['routeMode'] === 'string' ? activePolicy['routeMode'] as string : 'rule';
       this.status.channelMode = activePolicy['channelMode'] === 'dual' ? 'dual' : 'single';
@@ -1103,6 +1129,29 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
           this.dispatchLatest();
         }
       }
+    }
+  }
+
+  private async chooseUsProxy(plan: Record<string, Object>, gen: string, rev: number, socksPort: number): Promise<string> {
+    const candidates = loadUsProxyCandidates(this.context, plan);
+    this.status.honestLabel = '正在验证美国节点的实际代理连接';
+    this.publish();
+    let config = buildUsProbeConfig(candidates);
+    if (this.nodeSystemDns) config = await withSystemResolvedNodes(config, true);
+    if (!this.guard(gen, rev, socksPort, 'us-probe-dns')) return '';
+    const probeCore = await startNativeXray(config, this.context.filesDir);
+    if (!probeCore.ok || this.isAlreadyRunning(probeCore.message) ||
+      probeCore.ownerSeq === undefined || probeCore.ownerSeq <= 0) {
+      throw new Error('美国节点探测内核启动失败，请重新连接');
+    }
+    try {
+      if (!this.guard(gen, rev, socksPort, 'us-probe-start')) return '';
+      const verified = await verifyUsProxyCandidates(candidates);
+      if (!this.guard(gen, rev, socksPort, 'us-probe-result')) return '';
+      return applyVerifiedUsProxy(this.context, plan, verified, this.failoverEnabled, this.failoverGroup);
+    } finally {
+      const stopped = this.stopStartedXray(probeCore);
+      if (!stopped.ok || stopped.poisoned) throw new Error('美国节点探测内核未确认释放，已中止启动');
     }
   }
 
@@ -1294,6 +1343,14 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
     }
     let eventNetId = -1;
     if (handle !== null && typeof (handle as Record<string, Object>)['netId'] === 'number') eventNetId = (handle as Record<string, Object>)['netId'] as number;
+    let bearerType = -1;
+    if (kind === 'available' && eventNetId >= 0) {
+      try {
+        const caps = connection.getNetCapabilitiesSync(handle as connection.NetHandle);
+        if (caps.bearerTypes.indexOf(connection.NetBearType.BEARER_VPN) >= 0) return;
+        if (caps.bearerTypes.length > 0) bearerType = caps.bearerTypes[0];
+      } catch (_error) { /* Unknown type is not proof of loss; verify the path before rebuilding. */ }
+    }
     if (kind === 'lost' && eventNetId >= 0 && this.lastAvailableNetId >= 0 && eventNetId !== this.lastAvailableNetId) return;
     if (kind === 'available' && eventNetId >= 0 && eventNetId === this.lastAvailableNetId && !this.networkWasLost) return;
     // An observed topology change invalidates every old success, even inside an active recovery.
@@ -1314,6 +1371,8 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
     }
     const extra: Record<string, Object> = {};
     extra['net'] = kind;
+    if (bearerType >= 0) extra['bearerType'] = bearerType;
+    if (eventNetId >= 0) extra['netId'] = eventNetId;
     if (kind === 'lost' || kind === 'unavailable') {
       extra['recoveryRequested'] = false;
       this.emit('net', extra);
@@ -1344,8 +1403,43 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
       this.networkRecoverTimer = -1;
       if (this.generation !== gen || this.cancelled || !this.desiredRunning || this.status.networkState === 'unavailable') return;
       if (this.startInFlight || this.recoverInFlight || this.cleaningUp) { this.scheduleNetworkRecovery(); return; }
-      if (this.networkRefreshPending) { this.networkRefreshPending = false; this.requestRecover('latest-network'); }
+      if (this.polling) { this.scheduleNetworkRecovery(); return; }
+      this.verifyNetworkRefresh(gen).catch(() => {
+        if (this.generation === gen && this.networkRefreshPending) this.scheduleNetworkRecovery();
+      });
     }, 750);
+  }
+
+  private consumeVerifiedNetworkRefresh(): boolean {
+    const stats = getNativeStats();
+    if (this.status.networkState !== 'available' || this.verifiedNetworkEpoch !== this.status.networkEpoch ||
+      Date.now() - this.verifiedNetworkAt > 15000 || !stats.xrayRunning || !stats.tunRunning || stats.poisoned) return false;
+    this.networkRefreshPending = false;
+    if (this.networkRecoverTimer >= 0) clearTimeout(this.networkRecoverTimer);
+    this.networkRecoverTimer = -1;
+    if (this.status.phase === PHASE_DEGRADED) this.status.phase = PHASE_FORWARDER_RUNNING;
+    this.status.honestLabel = honestLabelOf(this.status);
+    this.publish();
+    this.emit('network-check', { 'ok': true, 'reason': 'network-still-usable' });
+    return true;
+  }
+
+  private async verifyNetworkRefresh(gen: string): Promise<void> {
+    if (!this.networkRefreshPending || this.generation !== gen || this.cancelled || !this.desiredRunning) return;
+    const epoch = this.status.networkEpoch;
+    // A topology notification is not a failed tunnel. Obtain a new result for
+    // this epoch through the existing SOCKS path before interrupting it.
+    await this.runCanaryCycle();
+    if (this.generation !== gen || this.cancelled || !this.desiredRunning) return;
+    if (epoch !== this.status.networkEpoch || this.startInFlight || this.recoverInFlight) {
+      if (this.networkRefreshPending) this.scheduleNetworkRecovery();
+      return;
+    }
+    if (this.consumeVerifiedNetworkRefresh()) return;
+    if (this.status.networkState !== 'unavailable' && this.networkRefreshPending) {
+      this.networkRefreshPending = false;
+      this.requestRecover('latest-network');
+    }
   }
 
   private requestRecover(reason: string): void {
@@ -1361,7 +1455,7 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
     }
     this.automaticRecoveries += 1;
     const gen = this.generation;
-    this.recover().catch((error: Object) => {
+    this.recover(reason).catch((error: Object) => {
       hilog.error(LOG_DOMAIN, LOG_TAG, 'recover %{public}s %{public}s', reason, this.errorMessage(error));
       this.requestCleanup('recover catch', gen);
     });
@@ -1464,6 +1558,12 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
 
       this.applyLiveEvidence();
       const nativeLive = getNativeStats().xrayRunning && getNativeStats().tunRunning;
+      const pathWorks = direct.ok && (this.payloadRouteMode() === 'direct' ||
+        proxy.ok && yt.ok && (this.payloadChannelMode() !== 'dual' || lineHealth.ok));
+      if (pathWorks && nativeLive && !this.status.nativePoisoned) {
+        this.verifiedNetworkEpoch = networkEpoch;
+        this.verifiedNetworkAt = Date.now();
+      }
       if (direct.ok && proxy.ok && yt.ok && nativeLive) {
         this.coreRestarts = 0;
         this.addressRefreshAttempted = false;
@@ -1666,7 +1766,7 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
     }
   }
 
-  private async recover(): Promise<void> {
+  private async recover(reason: string = ''): Promise<void> {
     if (this.cleaningUp || this.cancelled || this.recoverInFlight) {
       return;
     }
@@ -1684,6 +1784,7 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'recovering failStreak=%{public}d restarts=%{public}d rev=%{public}d',
         this.failStreak, this.coreRestarts, rev);
       const beginExtra: Record<string, Object> = {};
+      beginExtra['reason'] = reason;
       this.emit('recover-begin', beginExtra);
 
       if (this.coreRestarts >= CORE_RESTART_LIMIT) {
@@ -1812,6 +1913,10 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
       await this.saveRecoverySnapshot(gen, this.status.sessionRevision);
       if (!this.guard(gen, this.status.sessionRevision, this.socks.port, 'recover-snapshot')) return;
       recovered = true;
+      // This recovery may already cover notifications received while it was
+      // resolving/starting. Only a fresh check on the newest epoch consumes
+      // them; a genuinely newer or still-failing path remains pending.
+      if (this.networkRefreshPending) this.consumeVerifiedNetworkRefresh();
       const endExtra: Record<string, Object> = {};
       this.emit('recover-end', endExtra);
     } catch (error) {
@@ -1867,7 +1972,8 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
     const replacement = next !== null && next.kind === 'start' && next.generation !== this.generation &&
       controlAllowsStart(StatusStore.readText(this.context, CONTROL_FILE), next.generation, next.controlIntentId);
     if (!replacement && (next === null || next.kind !== 'stop')) {
-      this.status.endReason = reason.indexOf('recover') >= 0 || reason.indexOf('failover') >= 0 ? 'recovery-failed' : 'runtime-ended';
+      this.status.endReason = reason === 'onDestroy' ? 'system-destroyed' :
+        reason.indexOf('recover') >= 0 || reason.indexOf('failover') >= 0 ? 'recovery-failed' : 'runtime-ended';
       this.parkStop(this.generation);
     }
     hilog.info(LOG_DOMAIN, LOG_TAG, 'cleanup %{public}s', reason);
@@ -2218,11 +2324,8 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
     if (this.status.nativePoisoned) {
       return;
     }
-    // Called only after current-generation/current-network checks succeed and
-    // both native engines are alive. Bound consecutive unverified attempts,
-    // not successful transitions between Wi-Fi and mobile networks.
-    this.automaticRecoveries = 0;
-    this.recoveryWindowAt = Date.now();
+    // Successful traffic clears the warning/breaker, not the rolling restart
+    // count. Otherwise each successful rebuild reopens an unlimited loop.
     if (this.status.lastError === '自动恢复已暂停，请手动重新连接当前线路；未换节点。') {
       this.status.lastError = '';
     }
@@ -2342,19 +2445,12 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
     } catch (error) {
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'applied-policy receipt missing %{public}s', this.errorMessage(error));
     }
-    const source = JSON.parse(this.outboundJson) as Record<string, Object>;
-    if (source['channelMode'] === 'single') {
-      const meta: Record<string, Object> = {};
-      meta['name'] = source['singleName'] ?? '';
-      meta['region'] = source['singleRegion'] ?? '';
-      meta['split'] = false;
-      meta['ytName'] = meta['name']; meta['usName'] = meta['name']; meta['hkName'] = meta['name'];
-      meta['ytFailedOver'] = source['singleFailedOver'] === true;
-      meta['usFailedOver'] = source['singleFailedOver'] === true;
-      StatusStore.writeNodeMeta(this.context, JSON.stringify(meta));
-      this.status.nodeName = meta['name'] as string;
-      this.status.nodeRegion = meta['region'] as string;
-    }
+    const metaRaw = StatusStore.readText(this.context, NODE_META_FILE);
+    const meta = failoverSplitMeta(metaRaw || '{}', this.outboundJson);
+    if (meta !== metaRaw) StatusStore.writeNodeMeta(this.context, meta);
+    const node = parseNodeMeta(meta);
+    this.status.nodeName = node.name;
+    this.status.nodeRegion = node.region;
   }
 
   private async startXrayWithPortRetry(firstConfig: string): Promise<NativeResult> {
@@ -2554,9 +2650,11 @@ export default class TunnelVpnAbility extends VpnExtensionAbility {
       return empty;
     }
     let tag = '';
-    if (line.indexOf('[tun-in -> proxy-yt]') >= 0) {
+    // Xray uses >> for the default outbound after IPIfNonMatch exhausts
+    // both passes, and -> for an explicit rule. Both are real route evidence.
+    if (line.indexOf('[tun-in -> proxy-yt]') >= 0 || line.indexOf('[tun-in >> proxy-yt]') >= 0) {
       tag = 'proxy-yt';
-    } else if (line.indexOf('[tun-in -> proxy]') >= 0) {
+    } else if (line.indexOf('[tun-in -> proxy]') >= 0 || line.indexOf('[tun-in >> proxy]') >= 0) {
       tag = 'proxy';
     } else if (line.indexOf('[tun-in -> direct]') >= 0) {
       tag = 'direct';

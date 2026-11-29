@@ -68,6 +68,12 @@ export class HuksSecretStore {
     const stagingMeta = files.read(META_STAGING_FILE);
     const currentMeta = files.read(META_FILE);
     const newMeta = stagingMeta.length > 2 ? stagingMeta : currentMeta;
+    await HuksSecretStore.protectPreparedOutbound(context, newPlain, newMeta, commitAllowed);
+  }
+
+  static async protectPreparedOutbound(context: common.Context, newPlain: string, newMeta: string,
+    commitAllowed: () => boolean): Promise<void> {
+    const files = new StatusCommitFiles(context);
     const huksAvailable = await HuksSecretStore.isAvailable();
     let wrapOk = false;
     let envelope = '';

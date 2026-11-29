@@ -44,14 +44,6 @@ static void testCancelAndAck() {
     assert(lease.Wait(0, 0, &retained) == -1 && !retained); // late success is failure
     close(pair[0]); close(pair[1]);
 }
-static void testCallbackBalance() {
-    int releases = 0;
-    auto release = [](void* p) { ++*static_cast<int*>(p); };
-    { ProtectCallbackLease acquired(&releases, release); /* actual early-return/dup-failure path */ }
-    assert(releases == 1);
-    { ProtectCallbackLease acquired(&releases, release); acquired.Closing(); }
-    assert(releases == 1); // closing handle cannot be reused
-}
-int main() { testClaimBeforeTimeout(); testTimeoutBeforeClaim(); testCancelAndAck(); testCallbackBalance();
-    std::cout << "PASS production ProtectLease: claim/timeout barriers, exact fd reuse, late ACK, TSFN balance\n";
+int main() { testClaimBeforeTimeout(); testTimeoutBeforeClaim(); testCancelAndAck();
+    std::cout << "PASS production ProtectLease: claim/timeout barriers, exact fd reuse, late ACK\n";
 }

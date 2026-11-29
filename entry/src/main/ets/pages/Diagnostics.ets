@@ -10,7 +10,6 @@ import { NativePage } from '../components/NativePage';
 import { common } from '@kit.AbilityKit';
 import { promptAction, router } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
-import { fileIo, picker } from '@kit.CoreFileKit';
 import {
   PHASE_CANARY_OK,
   PHASE_CORE_RUNNING,
@@ -256,12 +255,8 @@ struct Diagnostics {
     if (ctx === null || this.exporting || this.busy) { return; }
     this.exporting = true;
     try {
-      const doc = await this.captureReport();
-      const incident: Record<string, Object> = { 'reportedAt': Date.now(), 'note': '用户在此刻保存故障现场；不是推断出的故障开始时间。' };
-      doc['incident'] = incident;
-      const path = DiagnosticReport.write(ctx, doc, true);
-      this.incidentName = path.substring(path.lastIndexOf('/') + 1);
-      this.lastReportPath = `已保存故障现场：${new Date(doc['time'] as number).toLocaleString()}`;
+      this.incidentName = await DiagnosticReport.captureIncident(ctx);
+      this.lastReportPath = `已保存于应用内故障现场：${this.incidentName}`;
       promptAction.showToast({ message: '现场已保留，未重连、未发起网络检查' });
     } catch (error) {
       promptAction.showToast({ message: UiFeedback.failure(ctx, 'export', error, '故障现场未保存，请重试。') });
@@ -275,15 +270,7 @@ struct Diagnostics {
     }
     this.exporting = true;
     try {
-      // Prefer the frozen incident, not a new post-reconnect state.
-      let raw = this.incidentName.length > 0 ? StatusStore.readText(ctx, this.incidentName) : '';
-      if (raw.length === 0) { raw = JSON.stringify(await this.captureReport(), null, 2); }
-      const options = new picker.DocumentSaveOptions();
-      options.newFileNames = [this.incidentName.length > 0 ? `穿山甲-${this.incidentName}` : `穿山甲-诊断-${Date.now()}.json`];
-      const uris = await new picker.DocumentViewPicker(ctx).save(options);
-      if (uris === undefined || uris.length === 0) { return; }
-      const dest = fileIo.openSync(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      try { fileIo.writeSync(dest.fd, raw); } finally { fileIo.closeSync(dest); }
+      if (!await DiagnosticReport.exportIncident(ctx, this.incidentName)) return;
       this.lastReportPath = '完整诊断文件已保存到所选位置';
       promptAction.showToast({ message: '已导出诊断文件' });
     } catch (error) {
@@ -421,7 +408,7 @@ struct Diagnostics {
                 this.runChecks();
               })
 
-            Button(this.exporting ? '正在导出…' : this.incidentName.length > 0 ? '导出最近故障现场' : '导出诊断报告')
+            Button(this.exporting ? '正在导出…' : '导出最近故障现场')
               .fontSize(14)
               .fontColor($r('sys.color.ohos_id_color_text_primary'))
               .backgroundColor($r('sys.color.ohos_id_color_button_normal'))
@@ -437,7 +424,7 @@ struct Diagnostics {
             Button('复制当前诊断摘要').margin({ top: 12 }).enabled(!this.exporting && !this.busy)
               .onClick(() => { this.copySummary(); })
 
-            Text('需要排查历史问题时，点“导出诊断报告”。')
+            Text('请先保存故障现场，再导出已保存的文件。')
               .fontSize(12)
               .fontColor($r('sys.color.ohos_id_color_text_secondary'))
               .width('100%')

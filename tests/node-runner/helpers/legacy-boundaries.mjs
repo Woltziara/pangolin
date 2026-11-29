@@ -4,6 +4,7 @@ const actual=makeLoader();
 // The gpt-* suites exercise these new production modules without these stubs.
 let uuid=0;
 export function legacyBoundary(name) {
+ if(name==='@kit.IPCKit') return {rpc:{RemoteObject:class{}}};
  if(name.endsWith('/AppLog')) return {AppLog:{info(){},debug(){},warn(){},error(){},fatal(){}}};
  if(name.endsWith('/ErrorJournal')) return {ERROR_JOURNAL_FILES:[],ErrorJournal:{start(){},record(){},error(){},read(){return {};}}};
  if(name.endsWith('/BuildIdentity')) return {BuildIdentity:{source:()=>''}};
@@ -23,6 +24,7 @@ export function legacyBoundary(name) {
  if (name.endsWith('/RunningSnapshot')) return {RunningSnapshot:{assertAuthorized(){},async record(){},async read(){throw Error('snapshot not supplied in legacy fixture');}}};
  if (name.endsWith('/OwnerExitRecovery')) return {OwnerExitRecovery:{async recover(){throw Error('owner-exit recovery is covered by its production fixture');}}};
  if (name.endsWith('/AppRouteCapability')) return {AppRouteCapability:{async current(){},async check(){},async forConfig(){},async forPayload(){}}};
+ if (name.endsWith('/UsProxySelection')) return {}; // These fixtures never carry a US probe plan.
  if (name.endsWith('/BackgroundProbeHost')) return {BACKGROUND_PROBE_HOST:{start(){},stop(){}}};
  return undefined;
 }

@@ -13,7 +13,7 @@ function reset(){deletedKey=false;failFile='';files=new Map([
  ['outbound.json','private-fixture'],['outbound.json.huks','cipher-fixture'],['node-meta.json','{}'],['applied-policy.json','{}'],['node-latency-test.json','{}'],
  ['xray-config.json','private-runtime'],['geoip.dat','public-db'],['future-private-cache.json','private-future']]);}
 const deps={
- './RuntimeJournal':{JOURNAL_FILES:['runtime-journal.jsonl','runtime-journal.1.jsonl','runtime-journal.2.jsonl','runtime-journal.3.jsonl']},
+ './RuntimeJournal':{LIFECYCLE_FILES:[],JOURNAL_FILES:['runtime-journal.jsonl','runtime-journal.1.jsonl','runtime-journal.2.jsonl','runtime-journal.3.jsonl']},
  './UiFeedback':{UI_FEEDBACK_FILE:'ui-feedback.json'},'./SettingsStore':{SETTINGS_FILE:'settings.json'},
  './EventStore':{EVENT_HEAD_FILE:'head.json',EVENT_SNAPSHOT_FILE:'snapshot.json',EVENTS_FILE:'events.json'},
  './HuksSecretStore':{HuksSecretStore:{async removeProtected(){deletedKey=true;files.delete('outbound.json.huks');}}},

@@ -27,8 +27,12 @@ files.set('native-stats.json',JSON.stringify(native));
 files.set('applied-policy.json',JSON.stringify({generation:status.generation,payloadDigest:status.payloadDigest,channelMode:'single',routeMode:'rule',at:now,userRules:['private.invalid'],secret:'do-not-export'}));
 const ledger={generation:status.generation,seq:70,events:Array.from({length:70},(_,i)=>({seq:i+1,kind:'tick',at:now,cookie:'credential-sentinel',
  direct:{message:'lookup foreign.private.invalid at 203.0.113.28:443 failed'},lastCanary:status.lastCanary}))};
-const Store={readStatus:()=>status,readText:(_c,n)=>files.get(n)||'',writeText(_c,n,v){files.set(n,v);},listNames:()=>[...files.keys()],removeFile:(_c,n)=>files.delete(n)};
+const Store={readStatus:()=>status,readText:(_c,n)=>files.get(n)||'',readStrictText:(_c,n)=>files.get(n)||'',writeText(_c,n,v){files.set(n,v);},listNames:()=>[...files.keys()],removeFile:(_c,n)=>files.delete(n)};
+let selected='export.json';
+const picker={DocumentSaveOptions:class {},DocumentViewPicker:class {async save(){return selected?[selected]:[];}}};
 const D=load(source('services/DiagnosticReport.ets'),{
+ '@kit.CoreFileKit':{fileIo:fs,picker},
+ './ErrorJournal':{ErrorJournal:{read:()=>({records:[{at:now-100,message:'safe'}],totalRecords:1,omittedFromReport:0})}},
  './SystemExitEvidence':{SystemExitEvidence:{read:()=>[{eventName:'APP_KILLED',time:now-1000,reason:'LowMemoryKill'}]}},
  '../core/UserFacingCopy':{redactDiagnosticText:t=>t},'./UiFeedback':{UI_FEEDBACK_FILE:'ui-feedback.json'},
  '@kit.AbilityKit':{bundleManager:{BundleFlag:{GET_BUNDLE_INFO_DEFAULT:1},async getBundleInfoForSelf(){return {versionName:'fixture'};}}},
@@ -48,13 +52,22 @@ report.incident={reportedAt:now};const firstPath=D.write(ctx,report,true),saved=
 status={...status,generation:'1800000999999'};await D.build(ctx,[]);
 assert.equal(files.get(basename(firstPath)),saved,'later status cannot overwrite captured incident');
 for(let i=0;i<6;i++){now++;D.write(ctx,report,true);}
-assert.equal([...files.keys()].filter(n=>/^incident-report-\d+\.json$/.test(n)).length,5);
+assert.equal([...files.keys()].filter(n=>/^incident-report-\d+\.json$/.test(n)).length,7);
 assert(D.latestIncident(ctx).endsWith(`${now}.json`));
 files.set('native-stats.json','null');assert.equal((await D.build(ctx,[])).snapshotFreshness.nativeMatchesSession,false);
 const vpn=source('vpn/TunnelVpnAbility.ets'),ui=source('pages/Diagnostics.ets');
 assert(vpn.includes('RuntimeJournal.sample(this.context'));assert(vpn.includes('RuntimeJournal.event(this.context'));
 assert(vpn.includes("native['appRouting'] = this.appRoutes?.diagnostics()"));
 const incidentBody=ui.slice(ui.indexOf('private async saveIncident'),ui.indexOf('private async exportReport'));
-assert(incidentBody.includes('DiagnosticReport.write(ctx, doc, true)'));assert(!/runChecks|startVpn|requestRecover|probeHttp/.test(incidentBody));
-assert(ui.includes('StatusStore.readText(ctx, this.incidentName)'));
-console.log('PASS actual journal + report: live native/HEV/AppRoute metrics, cross-session history, frozen incident, privacy, five-report retention, null/corrupt sidecar boundary, passive capture and VPN wiring');
+assert(incidentBody.includes('DiagnosticReport.captureIncident(ctx)'));assert(!/runChecks|startVpn|requestRecover|probeHttp/.test(incidentBody));
+const captured=await D.captureIncident(ctx);const frozen=files.get(captured);
+assert.equal(JSON.parse(frozen).incident.reportedAt,now);
+assert.equal(JSON.parse(frozen).errorJournal.first,now-100);
+status={...status,phase:'ERROR'};assert.equal(await D.exportIncident(ctx,captured),true);
+assert.equal(files.get('export.json'),frozen);
+const sameTime=await D.captureIncident(ctx);assert.notEqual(sameTime,captured);
+selected='';assert.equal(await D.exportIncident(ctx,captured),false);
+await assert.rejects(D.exportIncident(ctx,'incident-report-999.json'));
+assert.equal(files.get(captured),frozen);
+assert(ui.includes('DiagnosticReport.exportIncident(ctx, this.incidentName)'));
+console.log('PASS actual journal + report: live native/HEV/AppRoute metrics, cross-session history, frozen incident, privacy, preserved reports, same-millisecond uniqueness, frozen export, failure isolation, null/corrupt sidecar boundary, passive capture and VPN wiring');

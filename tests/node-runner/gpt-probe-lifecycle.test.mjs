@@ -4,6 +4,7 @@ let passed=0;
 const c=new Clock(), files=new Map(), calls=[], requests=[];let owner,keepStops=0;
 const sockets=[];let nonce=0;
 const mocks={
+  'services/BackgroundConnectionGuard.ets':{BACKGROUND_CONNECTION_GUARD:{attach(){},arm(){},disarm(){},detach(){},setForeground(){}}},
   '@kit.AbilityKit':{},'@kit.ArkTS':{util:{generateRandomUUID:()=>`probe-${++nonce}`}},
   '@kit.NetworkKit':{http:{RequestMethod:{GET:0},HttpDataType:{STRING:0},createHttp(){
     const d=deferred();const r={d,destroyed:0,request(){calls.push('http');requests.push(r);return d.promise;},destroy(){this.destroyed++;}};return r;}},
