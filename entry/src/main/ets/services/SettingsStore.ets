@@ -113,10 +113,23 @@ export class SettingsStore {
     return settings;
   }
 
+  static setNodeChoice(settings: AppSettings, id: string, chatgpt: boolean, usOnly: boolean = false): void {
+    if (settings.channelMode !== 'dual') {
+      settings.singleNodeId = id;
+      settings.singleAutoUs = id.length === 0 && usOnly;
+      return;
+    }
+    settings.selectionMode = SELECT_AUTO;
+    settings.manualNodeId = '';
+    if (chatgpt) { settings.chatgptNodeId = id; }
+    else { settings.generalNodeId = id; }
+  }
+
   /** 这些字段变更后必须重连才会生效（路由/选路/故障切换都只在启动时读取）。 */
   static requiresReconnect(before: AppSettings, after: AppSettings): boolean {
     return before.routeMode !== after.routeMode ||
       before.channelMode !== after.channelMode || before.singleNodeId !== after.singleNodeId ||
+      before.singleAutoUs !== after.singleAutoUs ||
       before.selectionMode !== after.selectionMode ||
       before.manualNodeId !== after.manualNodeId ||
       before.chatgptNodeId !== after.chatgptNodeId ||

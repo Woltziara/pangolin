@@ -81,6 +81,8 @@ test('real locked Xray: domains, domestic IP fallback, modes and explicit preced
       [{ domain: 'mmbiz.qpic.cn', network: 'udp' }, 'direct'],
       [{ domain: 'foreign-cdn.invalid' }, null],
       [{ domain: 'google.com', ip: '101.226.4.6' }, extra === dual ? 'proxy-yt' : 'proxy'],
+      [{ domain: 'chatgpt.com' }, 'proxy'],
+      [{ domain: 'oaistatic.com' }, 'proxy'],
       [{ domain: 'youtube.com', network: 'udp' }, 'block'],
       [{ ip: '223.5.5.5', port: 53, network: 'udp' }, 'dns-out'],
       [{ inbound: 'dns-internal', ip: '223.5.5.5', port: 53, network: 'udp' }, 'direct'],
@@ -88,6 +90,11 @@ test('real locked Xray: domains, domestic IP fallback, modes and explicit preced
     ]);
   }
   await verify({ routeMode: 'global' }, [[{ domain: 'mmbiz.qpic.cn' }, 'proxy'], [{ domain: 'unlisted-cdn.invalid' }, 'proxy']]);
+  await verify({ ...dual, routeMode: 'global' }, [
+    [{ domain: 'chatgpt.com' }, 'proxy'], [{ domain: 'oaistatic.com' }, 'proxy'],
+    [{ domain: 'www.google.com' }, 'proxy-yt'], [{ domain: 'mmbiz.qpic.cn' }, 'proxy-yt'],
+    [{ domain: 'foreign-cdn.invalid' }, 'proxy-yt']
+  ]);
   await verify({ routeMode: 'direct' }, [[{ domain: 'foreign-cdn.invalid' }, 'direct']]);
   await verify({ routeMode: 'global', userRules: [{ domain: 'qpic.cn', action: 'direct' }] }, [[{ domain: 'mmbiz.qpic.cn' }, 'direct']]);
   await verify({ userRules: [{ domain: 'qq.com', action: 'proxy' }] }, [[{ domain: 'szshort.weixin.qq.com' }, 'proxy']]);

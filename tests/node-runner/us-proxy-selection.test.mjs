@@ -114,6 +114,20 @@ test('dual-mode US auto verifies its own candidates while preserving the general
   assert.equal(effective.ytNodeId, 'general');
 });
 
+test('dual automatic selection ranks every region for general traffic but never sends GPT to a non-US node', async () => {
+  const f = fixture([node('us', 50), node('japan', 20, '日本'), node('hong-kong', 14, '中国香港'),
+    node('germany', 8, '德国')], { channelMode: 'dual', routeMode: 'global' });
+  const router = f.load('services/SplitRouter.ets');
+  await router.prepareSingleProxy({});
+  assert.equal(f.getPlan().ytNodeId, 'germany');
+  assert.deepEqual(f.getPlan().usCandidates, ['us']);
+  assert.equal(f.latencyUpdates.length, 4);
+
+  const noUs = fixture([node('non-us', 8, '中国香港')], { channelMode: 'dual', routeMode: 'global' });
+  await assert.rejects(noUs.load('services/SplitRouter.ets').prepareSingleProxy({}), /只使用美国节点/);
+  assert.equal(noUs.latencyUpdates.length, 0);
+});
+
 
 test('VPN startup releases its probe core before committing and starting the winning ID', async () => {
   const f = vpnFixture();

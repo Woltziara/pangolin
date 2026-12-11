@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.oscarwoltz.tongdao",
     "vendor": "oscarwoltz",
-    "versionCode": 1000146,
-    "versionName": "0.5.47-us-auto-selection",
+    "versionCode": 1000148,
+    "versionName": "0.5.49-gpt-rule-routing",
     "icon": "$media:layered_image",
     "label": "$string:app_name"
   }

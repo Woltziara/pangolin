@@ -163,25 +163,30 @@ export async function prepareYtUsPlan(context: common.Context, light: boolean): 
   if (usable.length === 0) {
     throw new Error('没有可连接的节点');
   }
-  let usList = nodesInRegion(nodes, REGION_US);
-  if (usList.length === 0) {
-    usList = usable;
-  }
-  const ytPool = light ? probe : usable;
   const roleSettings = SettingsStore.load(context);
-  const previous = StatusStore.readNodeMeta(context);
-  let yt = pinnedRoleNode(context, roleSettings.generalNodeId, '通用线路') ??
-    reusableNode(ytPool, previous.generalNodeId);
+  const usNodes = nodesInRegion(usable, REGION_US);
+  const directMode = roleSettings.routeMode === 'direct';
+  const usList = directMode && usNodes.length === 0 ? usable : usNodes;
+  const ytPool = directMode && light ? probe : usable;
+  const userRules = UserRuleStore.enabledRoutes(context);
+  let yt = pinnedRoleNode(context, roleSettings.generalNodeId, '通用线路');
   let us = pinnedRoleNode(context, roleSettings.chatgptNodeId, '美国线路');
-  const verifyUs = us === null && roleSettings.routeMode !== 'direct' && usList.some((node: NodeRecord) => node.region === REGION_US);
-  if (us === null && !verifyUs) us = reusableNode(usList, previous.usNodeId);
-  if (yt === null || us === null) {
-    const toProbe = yt === null ? probe : usList;
+  const verifyUs = us === null && !directMode;
+  if (verifyUs && usList.length === 0) {
+    throw new Error('请先添加可连接的美国节点，ChatGPT 自动线路只使用美国节点');
+  }
+  if (yt === null || verifyUs) {
+    const toProbe = yt === null ? ytPool : usList;
     await pingAll(toProbe);
     persistPingResults(context, NodeStore.loadNodes(context), toProbe);
-    yt = yt ?? pickFastestNode(ytPool, US_FALLBACK);
   }
-  const userRules = UserRuleStore.enabledRoutes(context);
+  if (yt === null) {
+    const rolePool = us === null ? usList.filter((node: NodeRecord) => node.latencyMs >= 0) : [us];
+    const reachable = directMode ? ytPool : ytPool.filter((node: NodeRecord) => node.latencyMs >= 0 &&
+      rolePool.some((candidate: NodeRecord) => unmappedGroupRuleError(userRules, node.group, candidate.group).length === 0));
+    if (reachable.length === 0) { throw new Error('没有测通且匹配规则的通用节点，请检查订阅或当前网络'); }
+    yt = pickFastestNode(reachable, []);
+  }
   let usCandidates: string[] = [];
   if (verifyUs) {
     const generalGroup = yt.group;

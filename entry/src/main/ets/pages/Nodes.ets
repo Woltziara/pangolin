@@ -1,11 +1,10 @@
-import { SettingsStore, SELECT_AUTO } from '../services/SettingsStore';
+import { SettingsStore } from '../services/SettingsStore';
 import { CONNECTION_POLICY } from '../services/ConnectionPolicy';
+import { AppliedPolicy } from '../services/AppliedPolicy';
 import { StatusStore } from '../services/StatusStore';
-import { HdsListItemCard, SuffixArrow } from '@kit.UIDesignKit';
-import { NodeDetail } from './NodeDetail';
 import { NativePage } from '../components/NativePage';
 // 穿山 (GPL-3.0) — 节点管理页：搜索 / 排序 / 分组筛选 / 收藏 / 重命名 / 分组 / 删除 / 详情。
-// 行操作走长按菜单（bindMenu），所有变更经 NodeStore 落盘 nodes.json（NodeCatalog 可读）。
+// 节点维护走行内菜单，所有节点资料变更经 NodeStore 落盘。
 import { common } from '@kit.AbilityKit';
 import { router } from '@kit.ArkUI';
 import { NodeStore, StoredNode } from '../services/NodeStore';
@@ -166,12 +165,15 @@ struct GroupPickDialog {
 export struct Nodes {
   @Prop embedded: boolean = false;
   @Prop @Watch('reload') revision: number = 0;
-  onRoleChange: () => void = () => {};
+  @Prop routeChangeDisabled: boolean = false;
+  onRouteSelection: (nodeId: string, chatgpt: boolean, usOnly: boolean) => void = () => {};
+  onGptDual: () => void = () => {};
   onInteraction: () => void = () => {};
   @State selectedId: string = '';
   @State usNodeId: string = '';
   @State dualChannel: boolean = false;
   @State singleNodeId: string = '';
+  @State runningSingleNodeId: string = '';
   @State generalNodeId: string = '';
   private nodeScroller: Scroller = new Scroller();
   private detailStack: NavPathStack = new NavPathStack();
@@ -206,7 +208,10 @@ export struct Nodes {
     const meta = StatusStore.readNodeMeta(ctx);
     this.usNodeId = settings.chatgptNodeId || meta.usNodeId;
     this.dualChannel = CONNECTION_POLICY.mode(ctx) === 'dual';
-    this.singleNodeId = settings.singleNodeId || meta.nodeId;
+    this.singleNodeId = settings.singleNodeId;
+    const applied = AppliedPolicy.current(ctx);
+    this.runningSingleNodeId = applied !== null && applied['channelMode'] === 'single' &&
+      typeof applied['singleNodeId'] === 'string' ? applied['singleNodeId'] as string : '';
     this.generalNodeId = settings.generalNodeId || meta.generalNodeId;
   }
 
@@ -453,7 +458,9 @@ export struct Nodes {
   }
 
   private roles(node: StoredNode): string {
-    if (!this.dualChannel) { return node.id === this.singleNodeId ? '单通道选择' : ''; }
+    if (!this.dualChannel) {
+      return node.id === this.runningSingleNodeId ? '正在使用' : node.id === this.singleNodeId ? '已选' : '';
+    }
     const labels: string[] = [];
     if (node.id === this.usNodeId) { labels.push('ChatGPT'); }
     if (node.id === this.generalNodeId) { labels.push('通用'); }
@@ -464,61 +471,68 @@ export struct Nodes {
     return this.nodes.find((node: StoredNode) => node.id === this.selectedId) ?? null;
   }
 
-  private assignRole(chatgpt: boolean): void {
-    if (this.context === null || this.selectedId.length === 0) { return; }
+  private assignRole(nodeId: string, chatgpt: boolean, usOnly: boolean = false): void {
+    if (this.context === null || this.routeChangeDisabled) { return; }
+    if (this.embedded) {
+      this.onRouteSelection(nodeId, chatgpt, usOnly);
+      return;
+    }
     SettingsStore.update(this.context, (settings) => {
-      if (!this.dualChannel) { settings.singleNodeId = this.selectedId; settings.singleAutoUs = false; return; }
-      settings.selectionMode = SELECT_AUTO;
-      settings.manualNodeId = '';
-      if (chatgpt) { settings.chatgptNodeId = this.selectedId; }
-      else { settings.generalNodeId = this.selectedId; }
+      SettingsStore.setNodeChoice(settings, nodeId, chatgpt, usOnly);
     });
     this.reload();
-    this.onRoleChange();
   }
 
-  private selectSingleAuto(usOnly: boolean): void {
-    if (this.context === null) return;
-    const ctx = this.context;
-    const current = SettingsStore.load(ctx);
-    if (current.singleNodeId.length === 0 && current.singleAutoUs === usOnly) return;
-    SettingsStore.update(ctx, (settings) => {
-      settings.singleNodeId = '';
-      settings.singleAutoUs = usOnly;
-    });
-    this.reload();
-    this.onRoleChange();
+  private tapNode(node: StoredNode): void {
+    if (this.dualChannel || !this.embedded) {
+      this.selectedId = node.id;
+      this.onInteraction();
+      return;
+    }
+    this.assignRole(node.id, false);
   }
 
   @Builder
   NodeRow(node: StoredNode) {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: 12 }) {
-        Column({ space: 4 }) {
-          Text(this.shortName(node)).fontSize(16).fontWeight(FontWeight.Medium)
-            .fontColor($r('sys.color.ohos_id_color_text_primary'))
-            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-          Text(nodeSourceLabel(this.sourceLabels, node.sourceId)).fontSize(12).maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .fontColor($r('sys.color.ohos_id_color_text_secondary'))
-          if (this.roles(node).length > 0) {
-            Text(this.roles(node)).fontSize(13)
-              .fontColor($r('sys.color.ohos_id_color_text_primary_activated'))
-          }
-          if (node.favorite) { Text('已收藏').fontSize(12).fontColor($r('sys.color.ohos_id_color_text_secondary')) }
-        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        Column({ space: 4 }) {
-          if (node.latencyText.length > 0) {
-            Text(node.latencyText).fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.latencyColor(node.latencyText))
-          }
-          if (this.multiplier(node).length > 0) {
-            Text(this.multiplier(node)).fontSize(12).fontColor($r('sys.color.ohos_id_color_text_secondary'))
-          }
-        }.alignItems(HorizontalAlign.End)
-      }.width('100%').padding({ left: 12, right: 12, top: 16, bottom: 16 })
-    }.width('100%').borderRadius(12)
-      .backgroundColor(this.selectedId === node.id ? $r('sys.color.ohos_id_color_component_normal') : Color.Transparent)
-      .onClick(() => { this.selectedId = node.id; this.onInteraction(); })
+    Row({ space: 4 }) {
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 12 }) {
+          Column({ space: 4 }) {
+            Text(this.shortName(node)).fontSize(16).fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.ohos_id_color_text_primary'))
+              .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+            Text(nodeSourceLabel(this.sourceLabels, node.sourceId)).fontSize(12).maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+            if (this.roles(node).length > 0) {
+              Text(this.roles(node)).fontSize(13)
+                .fontColor($r('sys.color.ohos_id_color_text_primary_activated'))
+            }
+            if (node.favorite) { Text('已收藏').fontSize(12).fontColor($r('sys.color.ohos_id_color_text_secondary')) }
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          Column({ space: 4 }) {
+            if (node.latencyText.length > 0) {
+              Text(node.latencyText).fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.latencyColor(node.latencyText))
+            }
+            if (this.multiplier(node).length > 0) {
+              Text(this.multiplier(node)).fontSize(12).fontColor($r('sys.color.ohos_id_color_text_secondary'))
+            }
+          }.alignItems(HorizontalAlign.End)
+        }.width('100%').padding({ left: 12, right: 12, top: 16, bottom: 16 })
+      }.layoutWeight(1).borderRadius(12)
+        .backgroundColor(this.selectedId === node.id ? $r('sys.color.ohos_id_color_component_normal') : Color.Transparent)
+        .enabled(this.dualChannel || !this.embedded || !this.routeChangeDisabled)
+        .onClick(() => { this.tapNode(node); })
+      Button('更多').buttonStyle(ButtonStyleMode.TEXTUAL).fontSize(13)
+        .accessibilityText(`${this.shortName(node)}，更多操作`)
+        .bindMenu([
+          { value: '高级详情', action: () => { this.openDetail(node); } },
+          { value: node.favorite ? '取消收藏' : '收藏', action: () => { this.toggleFavorite(node); } },
+          { value: '重命名', action: () => { this.openRename(node); } },
+          { value: '分组', action: () => { this.openGroup(node); } },
+          { value: '删除', action: () => { this.confirmDelete(node); } }
+        ])
+    }.width('100%')
   }
 
   @Builder
@@ -538,11 +552,19 @@ export struct Nodes {
           { value: '订阅管理', action: () => { router.pushUrl({ url: 'pages/Subscriptions' }); } }
         ])
       }.width('100%')
-      if (!this.dualChannel && this.nodes.some((node: StoredNode) => node.region === REGION_US)) {
-        Button('自动选节点').buttonStyle(ButtonStyleMode.TEXTUAL).fontSize(13).bindMenu([
-          { value: '自动选择', action: () => { this.selectSingleAuto(false); } },
-          { value: '自动选择美国节点', action: () => { this.selectSingleAuto(true); } }
-        ])
+      if (this.embedded && this.nodes.some((node: StoredNode) => node.region === REGION_US)) {
+        Button('GPT 美国 · 通用最快').buttonStyle(ButtonStyleMode.TEXTUAL).fontSize(13)
+          .enabled(!this.routeChangeDisabled).onClick(() => { this.onGptDual(); })
+      }
+      if (!this.dualChannel && this.nodes.length > 0) {
+        Row({ space: 8 }) {
+          Button('自动选节点').buttonStyle(ButtonStyleMode.TEXTUAL).fontSize(13)
+            .enabled(!this.routeChangeDisabled).onClick(() => { this.assignRole('', false); })
+          if (this.nodes.some((node: StoredNode) => node.region === REGION_US)) {
+            Button('自动选美国节点').buttonStyle(ButtonStyleMode.TEXTUAL).fontSize(13)
+              .enabled(!this.routeChangeDisabled).onClick(() => { this.assignRole('', false, true); })
+          }
+        }.width('100%')
       }
       if (this.latencyMessage.length > 0) {
         Text(this.latencyMessage).fontSize(12).fontColor($r('sys.color.ohos_id_color_text_secondary')).width('100%')
@@ -562,7 +584,7 @@ export struct Nodes {
       }.lanes({ minLength: 280, maxLength: 520 }, 16)
         .divider({ strokeWidth: 0.5, color: $r('sys.color.ohos_id_color_list_separator'), startMargin: 12, endMargin: 12 })
         .width('100%').layoutWeight(1).scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring)
-      if (this.selected() !== null) {
+      if ((this.dualChannel || !this.embedded) && this.selected() !== null) {
         Divider()
         Text(this.shortName(this.selected()!)).fontSize(14).width('100%').maxLines(2)
         Text(nodeSourceLabel(this.sourceLabels, this.selected()!.sourceId)).fontSize(12)
@@ -570,18 +592,10 @@ export struct Nodes {
         Flex({ wrap: FlexWrap.Wrap }) {
           if (this.dualChannel) {
             Button('用于 ChatGPT').fontSize(14).margin({ right: 8, bottom: 8 })
-              .onClick(() => { this.assignRole(true); })
+              .enabled(!this.routeChangeDisabled).onClick(() => { this.assignRole(this.selectedId, true); })
           }
           Button(this.dualChannel ? '用于通用' : '用于单通道').fontSize(14).margin({ right: 8, bottom: 8 })
-            .onClick(() => { this.assignRole(false); })
-          Button('更多').buttonStyle(ButtonStyleMode.TEXTUAL).fontSize(14)
-            .bindMenu([
-              { value: '高级详情', action: () => { if (this.selected() !== null) { this.openDetail(this.selected()!); } } },
-              { value: this.selected()!.favorite ? '取消收藏' : '收藏', action: () => { if (this.selected() !== null) { this.toggleFavorite(this.selected()!); } } },
-              { value: '重命名', action: () => { if (this.selected() !== null) { this.openRename(this.selected()!); } } },
-              { value: '分组', action: () => { if (this.selected() !== null) { this.openGroup(this.selected()!); } } },
-              { value: '删除', action: () => { if (this.selected() !== null) { this.confirmDelete(this.selected()!); } } }
-            ])
+            .enabled(!this.routeChangeDisabled).onClick(() => { this.assignRole(this.selectedId, false); })
         }.width('100%')
       }
     }.width('100%').height('100%').alignItems(HorizontalAlign.Start)

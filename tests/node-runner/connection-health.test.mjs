@@ -163,12 +163,12 @@ const router=load('services/SplitRouter.ets',{
   './AppRouteStore':{AppRouteStore:{load(){return {version:1,enabled:false,rules:[]};}}},
   '../core/AppRoutePayload':{AppRoutePayload:class { constructor(){this.config={version:1,enabled:false,rules:[]};this.nodes=[];} },AppNodeOutbound:class {}}
 });
-await router.prepareSingleProxy({});assert.equal(rankCalls,0,'pin and valid general ID bypass ranking');
+await router.prepareSingleProxy({});assert.equal(rankCalls,1,'automatic general selection remeasures instead of reusing the old ID');
 assert.equal(prepared.usCandidates,undefined);
 selectedUs='';
-await router.prepareSingleProxy({});assert.equal(rankCalls,1,'automatic US selection screens fresh candidates even when the previous ID is still present');
+await router.prepareSingleProxy({});assert.equal(rankCalls,2,'the shared scan also covers the automatic US shortlist');
 assert.deepEqual(prepared.usCandidates,['test-id']);
-console.log('PASS actual selection router: reuse valid general IDs, preserve pins, screen fresh US auto candidates');
+console.log('PASS actual selection router: refresh the general ranking, preserve pins, screen fresh US auto candidates');
 const probeStatus = liveStatus();
 probeStatus.probeGoogleUrl = 'http://example.test/google';
 probeStatus.probeDirectUrl = 'https://example.test/direct';

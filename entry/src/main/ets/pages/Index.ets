@@ -48,6 +48,7 @@ import {
   AppSettings,
   ROUTE_DIRECT,
   ROUTE_GLOBAL,
+  ROUTE_RULE,
   SELECT_MANUAL,
   SettingsStore
 } from '../services/SettingsStore';
@@ -89,6 +90,7 @@ struct Index {
   @State usName: string = '';
   @State nodes: Array<NodeRecord> = [];
   @State busy: boolean = false;
+  @State switchingRoute: boolean = false;
   @State petState: string = 'idle';
   @State statusSyncing: boolean = false;
   @State running: boolean = false;
@@ -209,8 +211,8 @@ struct Index {
     }
     this.welcomeController = new CustomDialogController({
       builder: PangolinWelcome({ message: '三步上手：\n1. 在「节点」中选择添加节点，进入导入页扫码、粘贴链接或选择配置文件\n' +
-        '2. 选择一个节点，或保持自动选择\n' +
-        '3. 回到「首页」点连接，首次会弹出系统 VPN 授权，点允许即可\n\n' +
+        '2. 点一个节点直接连接，或点自动选节点\n' +
+        '3. 首次连接时允许系统 VPN 授权\n\n' +
         '本版可按需要使用单通道或双通道，可导入和保存多个节点，使用订阅、测速、自动选路、规则和数据管理。节点和网络服务需自行准备。' }),
       autoCancel: true
     });
@@ -225,7 +227,7 @@ struct Index {
    * 失败经 startTunnel 内部 try/catch 落到状态行，不弹窗。
    */
   private maybeAutoConnect(): void {
-    if (this.statusSyncing || this.busy) { return; }
+    if (this.statusSyncing || this.busy || this.switchingRoute) { return; }
     if (autoConnectAttempted) {
       return;
     }
@@ -787,9 +789,8 @@ struct Index {
   }
 
   private autoRoleLabel(chatgpt: boolean): string {
-    const us = this.dualChannel ? chatgpt && this.configuredNodes.some((node: StoredNode) => node.region === REGION_US) :
-      this.settings.singleAutoUs;
-    return us ? '自动选择美国节点' : '自动选择';
+    if (this.dualChannel) { return chatgpt ? '自动选择美国节点' : '自动选择最低延迟'; }
+    return this.settings.singleAutoUs ? '自动选择美国节点' : '自动选择';
   }
 
   private sourceForNodeId(id: string): string {
@@ -812,25 +813,48 @@ struct Index {
   }
 
   private selectRole(chatgpt: boolean, index: number): void {
-    this.activeTab = 0;
-    this.repairFailed = false;
-    if (this.context === null) { return; }
-    const id = index > 0 ? this.configuredNodes[index - 1].id : '';
-    if (id === (!this.dualChannel ? this.settings.singleNodeId : chatgpt ? this.settings.chatgptNodeId : this.settings.generalNodeId)) { return; }
-    SettingsStore.update(this.context, (settings) => {
-      if (!this.dualChannel) { settings.singleNodeId = id; settings.singleAutoUs = false; }
-      else {
-        settings.selectionMode = 'auto'; settings.manualNodeId = '';
-        if (chatgpt) { settings.chatgptNodeId = id; } else { settings.generalNodeId = id; }
-      }
+    const node = index > 0 ? this.configuredNodes[index - 1] : undefined;
+    if (index > 0 && node === undefined) { return; }
+    this.changeRoute((settings: AppSettings) => {
+      SettingsStore.setNodeChoice(settings, node?.id ?? '', chatgpt);
     });
-    this.configPending = true;
-    this.pageRevision += 1;
-    this.refresh();
+  }
+
+  private async changeRoute(update: (settings: AppSettings) => void, connectWhenOff: boolean = true): Promise<void> {
+    const ctx = this.context;
+    if (ctx === null || this.busy || this.statusSyncing || this.switchingRoute) { return; }
+    try {
+      SettingsStore.update(ctx, update);
+      this.configPending = true;
+      this.pageRevision += 1;
+      if (AppliedPolicy.matches(ctx) || (!connectWhenOff && !this.running && !this.needsSystemAction)) {
+        this.refresh();
+        return;
+      }
+      this.activeTab = 0;
+      this.switchingRoute = true;
+      this.repairFailed = false;
+      this.operationError = '';
+      await this.applyConnection();
+    } catch (error) {
+      this.operationError = UiFeedback.failure(ctx, 'select-route', error, '无法保存线路，请再试一次。');
+      this.activeTab = 0;
+    } finally {
+      this.switchingRoute = false;
+    }
+  }
+
+  private selectGptDual(): void {
+    this.changeRoute((settings: AppSettings) => {
+      settings.channelMode = 'dual';
+      settings.routeMode = ROUTE_RULE;
+      SettingsStore.setNodeChoice(settings, '', true);
+      SettingsStore.setNodeChoice(settings, '', false);
+    });
   }
 
   private async applyConnection(): Promise<void> {
-    if (this.busy || this.context === null) return;
+    if (this.busy || this.statusSyncing || this.context === null) return;
     let epoch = CONNECTION_CONTROLLER.beginStartIntent();
     this.busy = true;
     try {
@@ -1109,6 +1133,7 @@ struct Index {
       Text(!this.dualChannel ? '单通道节点' : chatgpt ? 'ChatGPT' : '通用').fontSize(16).fontWeight(FontWeight.Medium)
       Row({ space: 8 }) {
         Select(this.roleOptions(chatgpt)).selected(this.roleIndex(chatgpt)).value(this.roleValue(chatgpt))
+          .enabled(!this.busy && !this.statusSyncing && !this.switchingRoute)
           .layoutWeight(1).onSelect((index: number) => { this.selectRole(chatgpt, index); })
         if (!this.dualChannel) {
           Button(this.nodeSpeedRunning ? '测速中' : '测速').fontSize(14)
@@ -1156,10 +1181,10 @@ struct Index {
       Row() {
         Text(this.recoveryStep.length > 0 ? '正在修复连接' : this.honestLabel)
           .fontSize(26).fontWeight(FontWeight.Medium).fontColor(this.labelColor()).layoutWeight(1)
-        Button(this.configPending && !this.busy ? '应用并连接' : this.needsSystemAction ? this.busy ? '恢复中…' : '恢复连接' : this.configPending ? '应用并连接' : this.running ? '断开' : this.busy ? '取消' : this.needsHelp ? '重新连接' : '连接')
+        Button(this.switchingRoute ? '正在切换…' : this.configPending && !this.busy ? '应用并连接' : this.needsSystemAction ? this.busy ? '恢复中…' : '恢复连接' : this.configPending ? '应用并连接' : this.running ? '断开' : this.busy ? '取消' : this.needsHelp ? '重新连接' : '连接')
           .fontSize(14).buttonStyle(this.running || this.busy ? ButtonStyleMode.NORMAL : ButtonStyleMode.EMPHASIZED)
           .constraintSize({ minWidth: 76, minHeight: 42 })
-          .enabled(this.busy || this.running || !this.statusSyncing && this.canStart())
+          .enabled(!this.switchingRoute && (this.busy || this.running || !this.statusSyncing && this.canStart()))
           .onClick(() => {
             if (this.configPending && !this.busy) { this.applyConnection(); }
             else if (this.needsSystemAction) { this.restoreConnectionHere(); }
@@ -1173,15 +1198,7 @@ struct Index {
         Text(this.recoveryStep || this.operationError || this.hintText).fontSize(14).fontColor($r('sys.color.ohos_id_color_text_secondary'))
         this.NextConnectionAction()
       }
-      Select([{ value: '按规则连接' }, { value: '全局代理' }, { value: '全部直连' }])
-        .value(this.settings.routeMode === ROUTE_GLOBAL ? '全局代理' : this.settings.routeMode === ROUTE_DIRECT ? '全部直连' : '按规则连接')
-        .selected(this.settings.routeMode === ROUTE_GLOBAL ? 1 : this.settings.routeMode === ROUTE_DIRECT ? 2 : 0)
-        .width('100%').onSelect((index: number) => {
-          if (this.context !== null) {
-            SettingsStore.update(this.context, (settings) => { settings.routeMode = index === 1 ? ROUTE_GLOBAL : index === 2 ? ROUTE_DIRECT : 'rule'; });
-            this.configPending = true; this.pageRevision += 1; this.refresh();
-          }
-        })
+      this.RouteModeSelector()
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
@@ -1233,7 +1250,7 @@ struct Index {
             .onClick(() => { router.pushUrl({ url: 'pages/Import' }); })
         }.width('100%')
       }
-      if (this.configPending) {
+      if (this.configPending && !this.switchingRoute) {
         Text('设置已保存，点上方“应用并连接”生效。').fontSize(13)
           .fontColor($r('sys.color.ohos_id_color_text_secondary')).width('100%')
       }
@@ -1248,18 +1265,23 @@ struct Index {
   }
 
   @Builder
+  RouteModeSelector() {
+    Select([{ value: '按规则连接' }, { value: '全局代理' }, { value: '全部直连' }])
+      .value(this.settings.routeMode === ROUTE_GLOBAL ? '全局代理' : this.settings.routeMode === ROUTE_DIRECT ? '全部直连' : '按规则连接')
+      .selected(this.settings.routeMode === ROUTE_GLOBAL ? 1 : this.settings.routeMode === ROUTE_DIRECT ? 2 : 0)
+      .enabled(!this.busy && !this.statusSyncing && !this.switchingRoute)
+      .width('100%').onSelect((index: number) => {
+        this.changeRoute((settings: AppSettings) => {
+          settings.routeMode = index === 1 ? ROUTE_GLOBAL : index === 2 ? ROUTE_DIRECT : 'rule';
+        }, false);
+      })
+  }
+
+  @Builder
   ModePicker() {
     Column({ space: 8 }) {
       Text('连接模式').fontSize(16).fontWeight(FontWeight.Medium)
-      Select([{ value: '按规则连接' }, { value: '全局代理' }, { value: '全部直连' }])
-        .value(this.settings.routeMode === ROUTE_GLOBAL ? '全局代理' : this.settings.routeMode === ROUTE_DIRECT ? '全部直连' : '按规则连接')
-        .selected(this.settings.routeMode === ROUTE_GLOBAL ? 1 : this.settings.routeMode === ROUTE_DIRECT ? 2 : 0)
-        .width('100%').onSelect((index: number) => {
-          if (this.context !== null) {
-            SettingsStore.update(this.context, (settings) => { settings.routeMode = index === 1 ? ROUTE_GLOBAL : index === 2 ? ROUTE_DIRECT : 'rule'; });
-            this.configPending = true; this.pageRevision += 1; this.refresh();
-          }
-        })
+      this.RouteModeSelector()
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
@@ -1279,13 +1301,14 @@ struct Index {
               Text(this.recoveryStep || this.operationError || this.hintText).fontSize(13).layoutWeight(1)
               this.NextConnectionAction()
             }
-            if ((this.running || this.busy) && this.configPending && !this.needsSystemAction) {
+            if ((this.running || this.busy) && this.configPending && !this.needsSystemAction && !this.switchingRoute) {
               Button(this.running ? '断开' : '取消').buttonStyle(ButtonStyleMode.NORMAL).onClick(() => { this.stopTunnel(); })
             }
-            Button(this.needsSystemAction ? this.busy ? '恢复中…' : '恢复连接' : this.configPending ? '应用并连接' : this.busy && !this.running ? '取消' : this.running ? '断开' : this.needsHelp ? '重新连接' : '连接')
+            Button(this.switchingRoute ? '正在切换…' : this.configPending && !this.busy ? '应用并连接' : this.needsSystemAction ? this.busy ? '恢复中…' : '恢复连接' : this.configPending ? '应用并连接' : this.busy && !this.running ? '取消' : this.running ? '断开' : this.needsHelp ? '重新连接' : '连接')
               .buttonStyle(this.running && !this.configPending ? ButtonStyleMode.NORMAL : ButtonStyleMode.EMPHASIZED)
-              .enabled(this.busy || this.running || this.canStart()).onClick(() => {
-                if (this.needsSystemAction) { this.restoreConnectionHere(); }
+              .enabled(!this.switchingRoute && (this.busy || this.running || !this.statusSyncing && this.canStart())).onClick(() => {
+                if (this.configPending && !this.busy) { this.applyConnection(); }
+                else if (this.needsSystemAction) { this.restoreConnectionHere(); }
                 else if (this.busy && !this.configPending) { this.stopTunnel(); }
                 else if (this.configPending) { this.applyConnection(); }
                 else if (this.running) { this.stopTunnel(); } else { this.startTunnel(); }
@@ -1315,7 +1338,7 @@ struct Index {
             Button('ChatGPT 仍不更新？恢复应用').buttonStyle(ButtonStyleMode.TEXTUAL)
               .onClick(() => { router.pushUrl({ url: 'pages/Recovery' }); })
           }
-          if (this.configPending) {
+          if (this.configPending && !this.switchingRoute) {
             Text('设置已保存，应用时会重新连接。').fontSize(13).fontColor($r('sys.color.ohos_id_color_text_secondary')).width('100%')
           }
         }.width('100%').padding(8).alignItems(HorizontalAlign.Start)
@@ -1358,10 +1381,9 @@ struct Index {
     Row({ space: 8 }) {
       Text('连接通道').fontSize(13).fontColor($r('sys.color.ohos_id_color_text_secondary'))
       Select([{ value: '单通道' }, { value: '双通道' }]).selected(this.dualChannel ? 1 : 0)
+        .enabled(!this.busy && !this.statusSyncing && !this.switchingRoute)
         .value(this.dualChannel ? '双通道' : '单通道').onSelect((index: number) => {
-          if (this.context === null) { return; }
-          SettingsStore.update(this.context, (settings) => { settings.channelMode = index === 1 ? 'dual' : 'single'; });
-          this.configPending = true; this.pageRevision += 1; this.refresh();
+          this.changeRoute((settings: AppSettings) => { settings.channelMode = index === 1 ? 'dual' : 'single'; }, false);
         })
     }.width('100%')
   }
@@ -1389,7 +1411,15 @@ struct Index {
                 }
               })
             GridCol({ span: this.panelSpan(1) }) {
-              Nodes({ embedded: true, revision: this.pageRevision, onInteraction: () => { this.activeTab = 1; }, onRoleChange: () => { this.configPending = true; this.pageRevision += 1; this.refresh(); } })
+              Nodes({
+                embedded: true, revision: this.pageRevision,
+                routeChangeDisabled: this.busy || this.statusSyncing || this.switchingRoute,
+                onInteraction: () => { this.activeTab = 1; },
+                onRouteSelection: (id: string, chatgpt: boolean, usOnly: boolean) => {
+                  this.changeRoute((settings: AppSettings) => { SettingsStore.setNodeChoice(settings, id, chatgpt, usOnly); });
+                },
+                onGptDual: () => { this.selectGptDual(); }
+              })
             }.height(this.panelHeight(1)).visibility(this.panelVisible(1) ? Visibility.Visible : Visibility.None)
             GridCol({ span: this.panelSpan(2) }) { Rules({ embedded: true, revision: this.pageRevision, onInteraction: () => { this.activeTab = 2; } }) }
               .height(this.panelHeight(2)).visibility(this.panelVisible(2) ? Visibility.Visible : Visibility.None)
